@@ -2,11 +2,29 @@ import Photos
 import SwiftUI
 import UIKit
 
+private enum FloatingRailPopover: Equatable {
+    case touchMode
+    case quickActions
+}
+
+private struct KeyboardEchoBarHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 46
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+private struct PcKeyboardHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 296
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 /// Strata v3.0 Remote Desktop Stream Session Screen:
 /// - Zero legacy floatingControlBall dead code.
-/// - Landscape / iPad: 4-item Liquid Glass Right Rail (`操作 / 键盘 / 显示桌面 / 展开所有窗口`) with 1-tap direct keyboard.
-/// - Portrait: Floating Liquid Glass Bottom Dock (`R01b`) + bottom sheet Operation Drawer.
-/// - Far-left minimal vertical translucent HUD (never overlaps right rail or keyboard).
+/// - Landscape / iPad & Portrait: Unified 4-item Liquid Glass Rail / Dock (`操作 / 键盘 / 触控 / 快捷`).
+/// - Far-left minimal vertical translucent HUD (respects safe-area notch / Dynamic Island).
 /// - Mode-linked cursor visibility & dual mouse helpers (`屏幕触控` -> silhouette virtual mouse; `鼠标指针` -> floating circular L/R buttons).
 struct StreamView: View {
     let host: SavedHost
@@ -33,11 +51,15 @@ struct StreamView: View {
 
     @State private var showControlCenter = false
     @State private var controlCenterPage: ControlSubpage? = nil
+    @State private var activePopover: FloatingRailPopover? = nil
     @State private var rightRailCollapsed = false
     @State private var rightRailCollapseWork: DispatchWorkItem?
 
     @State private var activeKeyboardMode: ActiveKeyboardMode = .hidden
     @State private var keyboardInsetHeight: CGFloat = 0
+    @StateObject private var keyboardPreviewState = KeyboardInputPreviewState()
+    @State private var nativeEchoBarHeight: CGFloat = 46
+    @State private var pcKeyboardHeight: CGFloat = 296
     @State private var showVirtualGamepad = false
     @State private var editVirtualGamepad = false
     @State private var virtualDragLocked = false
@@ -73,10 +95,29 @@ struct StreamView: View {
     }
 
     private var effectiveKeyboardAvoidanceHeight: CGFloat {
-        if activeKeyboardMode == .pcFull {
-            return 248
+        switch activeKeyboardMode {
+        case .hidden:
+            return 0
+        case .nativeIme:
+            if keyboardInsetHeight > 1 {
+                return KeyboardAvoidanceMath.computeTotalObstructionHeight(
+                    systemKeyboardHeight: keyboardInsetHeight,
+                    shortcutOrPreviewHeight: max(nativeEchoBarHeight, 48),
+                    accessoryPadding: 6
+                )
+            }
+            return KeyboardAvoidanceMath.computeTotalObstructionHeight(
+                systemKeyboardHeight: 0,
+                shortcutOrPreviewHeight: max(nativeEchoBarHeight, 44),
+                accessoryPadding: 8
+            )
+        case .pcFull:
+            return KeyboardAvoidanceMath.computeTotalObstructionHeight(
+                systemKeyboardHeight: 0,
+                shortcutOrPreviewHeight: max(pcKeyboardHeight, 296),
+                accessoryPadding: 8
+            )
         }
-        return keyboardInsetHeight
     }
 
     private var shouldShowSilhouetteVirtualMouse: Bool {
@@ -85,6 +126,7 @@ struct StreamView: View {
             && canControl
             && activeKeyboardMode == .hidden
             && !showControlCenter
+            && activePopover == nil
             && !showVirtualGamepad
     }
 
@@ -94,6 +136,7 @@ struct StreamView: View {
             && canControl
             && activeKeyboardMode == .hidden
             && !showControlCenter
+            && activePopover == nil
             && !showVirtualGamepad
     }
 
@@ -153,6 +196,7 @@ struct StreamView: View {
                 triggerInitialPanelIfNeeded()
             } else {
                 editVirtualGamepad = false
+                activePopover = nil
                 selectKeyboard(.hidden)
                 releaseAllControlState()
             }
@@ -171,6 +215,7 @@ struct StreamView: View {
             if editing {
                 showControlCenter = false
                 controlCenterPage = nil
+                activePopover = nil
                 selectKeyboard(.hidden)
                 releaseAllControlState()
             }
@@ -180,8 +225,16 @@ struct StreamView: View {
             if collapsed {
                 showControlCenter = false
                 controlCenterPage = nil
+                activePopover = nil
             }
             scheduleRightRailCollapse()
+        }
+        .onChange(of: activePopover) { _ in
+            updateHardwareCapture()
+            scheduleRightRailCollapse()
+        }
+        .onChange(of: keyboardPreviewState.isDraftFieldFocused) { _ in
+            updateHardwareCapture()
         }
         .onChange(of: appState.preferences.autoCollapseRightRail) { _ in scheduleRightRailCollapse() }
         .onChange(of: profileStore.currentProfile.name) { name in
@@ -257,21 +310,25 @@ struct StreamView: View {
         }
     }
 
-    // MARK: - Landscape & iPad Chrome (Right 4-Item Rail + Left-Docked Scrollable Drawer)
+    // MARK: - Landscape & iPad Chrome (Unified 4-Button Right Rail + Popover / Drawer)
 
     private func landscapeChrome(safeInsets: EdgeInsets) -> some View {
         HStack(spacing: 8) {
             Spacer(minLength: 0)
 
-            // Scrollable Operation Drawer (docked seamlessly left of the Right Rail)
+            // Scrollable Operation Drawer or Quick Popover (docked seamlessly left of the Right Rail)
             if showControlCenter {
                 operationDrawer(isPortraitSheet: false)
                     .padding(.vertical, max(10, safeInsets.top + 6))
                     .transition(.move(edge: .trailing).combined(with: .opacity))
+            } else if let popover = activePopover {
+                floatingPopoverCard(popover, isPortrait: false)
+                    .padding(.vertical, max(10, safeInsets.top + 6))
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
             }
 
-            // Right Narrow Rail (STRICTLY 4 ITEMS, NO EXTRA "收起" BUTTON — matches UU screenshots!)
-            if rightRailCollapsed && !showControlCenter {
+            // Right Narrow Rail (STRICTLY 4 ITEMS: 操作 / 键盘 / 触控 / 快捷)
+            if rightRailCollapsed && !showControlCenter && activePopover == nil {
                 Button {
                     StrataHaptics.light()
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
@@ -295,18 +352,20 @@ struct StreamView: View {
                     ) {
                         StrataHaptics.light()
                         withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                            activePopover = nil
                             showControlCenter.toggle()
                             if !showControlCenter { controlCenterPage = nil }
                         }
                     }
 
-                    // 1-TAP DIRECT KEYBOARD (NEVER opens a settings subpage!)
+                    // 1-TAP DIRECT KEYBOARD
                     railActionButton(
                         icon: "keyboard",
                         label: "键盘",
                         active: activeKeyboardMode != .hidden
                     ) {
                         StrataHaptics.light()
+                        activePopover = nil
                         if showControlCenter {
                             showControlCenter = false
                             controlCenterPage = nil
@@ -315,30 +374,29 @@ struct StreamView: View {
                     }
 
                     railActionButton(
-                        icon: "macwindow.on.rectangle",
-                        label: "显示桌面",
-                        active: false
+                        icon: "hand.tap.fill",
+                        label: "触控",
+                        active: activePopover == .touchMode
                     ) {
                         StrataHaptics.light()
-                        guard canControl else {
-                            showToast("当前为仅观看模式")
-                            return
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
+                            showControlCenter = false
+                            controlCenterPage = nil
+                            activePopover = (activePopover == .touchMode ? nil : .touchMode)
                         }
-                        session.sendShowDesktop()
-                        showToast("已发送显示桌面 (Win+D)")
                     }
 
                     railActionButton(
-                        icon: "square.grid.2x2",
-                        label: "展开所有\n窗口",
-                        active: false
+                        icon: "bolt.fill",
+                        label: "快捷",
+                        active: activePopover == .quickActions
                     ) {
                         StrataHaptics.light()
-                        guard canControl else {
-                            showToast("当前为仅观看模式")
-                            return
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
+                            showControlCenter = false
+                            controlCenterPage = nil
+                            activePopover = (activePopover == .quickActions ? nil : .quickActions)
                         }
-                        session.sendTaskView()
                     }
                 }
                 .padding(.vertical, 10)
@@ -348,7 +406,7 @@ struct StreamView: View {
                 .gesture(
                     DragGesture(minimumDistance: 24)
                         .onEnded { val in
-                            if val.translation.width > 26 && !showControlCenter {
+                            if val.translation.width > 26 && !showControlCenter && activePopover == nil {
                                 StrataHaptics.light()
                                 withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
                                     rightRailCollapsed = true
@@ -358,6 +416,7 @@ struct StreamView: View {
                 )
             }
         }
+        .padding(.trailing, max(8, safeInsets.trailing + 4))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -385,7 +444,7 @@ struct StreamView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Portrait Chrome (`R01b` Floating Liquid Glass Bottom Dock + Sheet Drawer)
+    // MARK: - Portrait Chrome (`R01b` Unified 4-Button Floating Bottom Dock + Popovers / Sheet Drawer)
 
     private func portraitChrome(safeInsets: EdgeInsets) -> some View {
         VStack(spacing: 10) {
@@ -395,6 +454,10 @@ struct StreamView: View {
                 operationDrawer(isPortraitSheet: true)
                     .padding(.horizontal, 10)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if activeKeyboardMode == .hidden, let popover = activePopover {
+                floatingPopoverCard(popover, isPortrait: true)
+                    .padding(.horizontal, 14)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             if activeKeyboardMode == .hidden {
@@ -402,26 +465,33 @@ struct StreamView: View {
                     dockButton(icon: "slider.horizontal.3", title: "操作", active: showControlCenter) {
                         StrataHaptics.light()
                         withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                            activePopover = nil
                             showControlCenter.toggle()
                             if !showControlCenter { controlCenterPage = nil }
                         }
                     }
                     dockButton(icon: "keyboard", title: "键盘", active: activeKeyboardMode != .hidden) {
                         StrataHaptics.light()
+                        activePopover = nil
                         showControlCenter = false
                         controlCenterPage = nil
                         toggleDirectKeyboard()
                     }
-                    dockButton(icon: "macwindow.on.rectangle", title: "显示桌面", active: false) {
+                    dockButton(icon: "hand.tap.fill", title: "触控", active: activePopover == .touchMode) {
                         StrataHaptics.light()
-                        if canControl {
-                            session.sendShowDesktop()
-                            showToast("已发送显示桌面 (Win+D)")
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
+                            showControlCenter = false
+                            controlCenterPage = nil
+                            activePopover = (activePopover == .touchMode ? nil : .touchMode)
                         }
                     }
-                    dockButton(icon: "square.grid.2x2", title: "所有窗口", active: false) {
+                    dockButton(icon: "bolt.fill", title: "快捷", active: activePopover == .quickActions) {
                         StrataHaptics.light()
-                        if canControl { session.sendTaskView() }
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
+                            showControlCenter = false
+                            controlCenterPage = nil
+                            activePopover = (activePopover == .quickActions ? nil : .quickActions)
+                        }
                     }
                 }
                 .padding(.horizontal, 10)
@@ -434,7 +504,10 @@ struct StreamView: View {
     }
 
     private func dockButton(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            action()
+            scheduleRightRailCollapse()
+        } label: {
             VStack(spacing: 3) {
                 Image(systemName: icon)
                     .font(.system(size: 16, weight: .semibold))
@@ -448,6 +521,153 @@ struct StreamView: View {
             .foregroundStyle(.white)
         }
         .buttonStyle(.plain)
+    }
+
+    private func floatingPopoverCard(_ popover: FloatingRailPopover, isPortrait: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(popover == .touchMode ? "操控模式" : "快捷操作")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.65))
+                .padding(.horizontal, 6)
+                .padding(.top, 2)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 4) {
+                    switch popover {
+                    case .touchMode:
+                        ForEach([TouchControlMode.trackpad, .directTouch, .tabletTouch, .gameMouse]) { mode in
+                            let selected = (controlMode == mode)
+                            Button {
+                                StrataHaptics.selection()
+                                switchTouchModeFromPopover(mode)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: mode.icon)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .frame(width: 22)
+                                        .foregroundStyle(selected ? LumaTheme.brandCyan : .white.opacity(0.85))
+                                    Text(mode.displayName)
+                                        .font(.system(size: 13.5, weight: selected ? .bold : .medium))
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                    if selected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(Color(red: 0.22, green: 0.56, blue: 1.0))
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 38)
+                                .background(
+                                    selected ? Color(red: 0.16, green: 0.49, blue: 1.0).opacity(0.26) : Color.white.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                    case .quickActions:
+                        quickPopoverRow(icon: "macwindow.on.rectangle", title: "显示桌面 (Win+D)") {
+                            guard canControl else { showToast("当前为仅观看模式"); return }
+                            session.sendShowDesktop()
+                            showToast("已发送显示桌面 (Win+D)")
+                        }
+                        quickPopoverRow(icon: "square.grid.2x2", title: "所有窗口 (Win+Tab)") {
+                            guard canControl else { showToast("当前为仅观看模式"); return }
+                            session.sendTaskView()
+                        }
+                        quickPopoverRow(icon: "gauge.with.dots.needle.67percent", title: "任务管理器 (Ctrl+Shift+Esc)") {
+                            guard canControl else { showToast("当前为仅观看模式"); return }
+                            session.sendInput([
+                                .keyEvent(vk: 0, scancode: 0x1D, down: true, extended: false),
+                                .keyEvent(vk: 0, scancode: 0x2A, down: true, extended: false),
+                                .keyEvent(vk: 0, scancode: 0x01, down: true, extended: false),
+                                .keyEvent(vk: 0, scancode: 0x01, down: false, extended: false),
+                                .keyEvent(vk: 0, scancode: 0x2A, down: false, extended: false),
+                                .keyEvent(vk: 0, scancode: 0x1D, down: false, extended: false)
+                            ])
+                            showToast("已打开任务管理器")
+                        }
+                        quickPopoverRow(icon: "camera.viewfinder", title: "无损截图") {
+                            saveLosslessScreenshot()
+                        }
+                        quickPopoverRow(icon: "pip.enter", title: "小窗模式 (PiP)") {
+                            if pipManager.isActive {
+                                pipManager.stopPiP()
+                            } else if pipManager.isSupported {
+                                pipManager.startPiP()
+                            } else {
+                                showToast("当前设备不支持画中画小窗模式")
+                            }
+                        }
+                        quickPopoverRow(icon: "arrow.triangle.2.circlepath", title: "恢复关键帧") {
+                            session.requestKeyframe()
+                            showToast("已请求电脑重发关键帧")
+                        }
+                        quickPopoverRow(icon: "lock.desktopcomputer", title: "锁定电脑 (Win+L)") {
+                            guard canControl else { showToast("当前为仅观看模式"); return }
+                            session.lockRemotePC()
+                            showToast("已发送锁屏指令")
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: isPortrait ? 310 : 290)
+        }
+        .padding(10)
+        .frame(maxWidth: isPortrait ? .infinity : 238)
+        .strataLiquidGlass(
+            cornerRadius: 16,
+            tint: Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.45),
+            dark: true,
+            shadowRadius: 18
+        )
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func quickPopoverRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            StrataHaptics.light()
+            withAnimation(.spring(response: 0.2, dampingFraction: 0.88)) {
+                activePopover = nil
+            }
+            action()
+            scheduleRightRailCollapse()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 22)
+                    .foregroundStyle(Color(red: 0.36, green: 0.68, blue: 1.0))
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 36)
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func switchTouchModeFromPopover(_ mode: TouchControlMode) {
+        if mode == .tabletTouch && showVirtualGamepad {
+            showVirtualGamepad = false
+            editVirtualGamepad = false
+        }
+        controlMode = mode
+        withAnimation(.spring(response: 0.2, dampingFraction: 0.88)) {
+            activePopover = nil
+        }
+        scheduleRightRailCollapse()
+        switch mode {
+        case .trackpad: showToast("已切换至鼠标指针模式")
+        case .directTouch: showToast("已切换至屏幕触控模式")
+        case .tabletTouch: showToast("已开启平板原生 10 指触控")
+        case .gameMouse: showToast("已切换至游戏视角模式")
+        }
     }
 
     private func operationDrawer(isPortraitSheet: Bool) -> some View {
@@ -750,6 +970,7 @@ struct StreamView: View {
             selectKeyboard(.hidden)
             releaseAllControlState()
             showControlCenter = false
+            activePopover = nil
             showFileTransfer = false
             showRemoteTerminal = false
             orientation.syncCurrentInterfaceOrientation()
@@ -784,6 +1005,7 @@ struct StreamView: View {
         hw.onToggleControlCenter = {
             StrataHaptics.light()
             withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                activePopover = nil
                 showControlCenter.toggle()
             }
         }
@@ -798,7 +1020,7 @@ struct StreamView: View {
         rightRailCollapseWork?.cancel()
         rightRailCollapseWork = nil
         guard appState.preferences.autoCollapseRightRail,
-              !rightRailCollapsed, !showControlCenter, !editVirtualGamepad else { return }
+              !rightRailCollapsed, !showControlCenter, activePopover == nil, !editVirtualGamepad else { return }
         let work = DispatchWorkItem {
             withAnimation(.easeInOut(duration: 0.2)) { rightRailCollapsed = true }
         }
@@ -866,6 +1088,7 @@ struct StreamView: View {
             pointerLocked: controlMode == .gameMouse
                 && canControl
                 && !showControlCenter
+                && activePopover == nil
                 && activeKeyboardMode == .hidden,
             onStageManagerWarning: {
                 showToast("台前调度小窗模式下系统限制鼠标锁定，请全屏使用游戏鼠标")
@@ -877,6 +1100,7 @@ struct StreamView: View {
         // Invisible Zero-Delay Native iOS IME Bridge (Mode A)
         NativeKeyboardBridgeView(
             mode: keyboardSelection,
+            previewState: keyboardPreviewState,
             sendInput: session.sendKeyboardInput,
             onSendClipboard: {
                 guard canControl else { return }
@@ -888,6 +1112,9 @@ struct StreamView: View {
                 withAnimation(.easeOut(duration: 0.2)) {
                     keyboardInsetHeight = h
                 }
+            },
+            onSendPreviewText: { text in
+                sendPreviewUnicodeText(text)
             }
         )
         .frame(width: 1, height: 1)
@@ -901,7 +1128,7 @@ struct StreamView: View {
             controlMode: $controlMode,
             fillScreen: $fillScreen,
             zoomScale: $zoomScale,
-            viewOnly: !canControl || showControlCenter || editVirtualGamepad,
+            viewOnly: !canControl || showControlCenter || activePopover != nil || editVirtualGamepad,
             virtualDragLocked: virtualDragLocked,
             applePencilPenEnabled: appState.preferences.applePencilPenEnabled,
             pointerSensitivity: appState.preferences.pointerSensitivity,
@@ -909,6 +1136,7 @@ struct StreamView: View {
             naturalScrolling: appState.preferences.naturalScrolling,
             smoothPacing: appState.preferences.framePacingMode == .smooth,
             keyboardInsetHeight: effectiveKeyboardAvoidanceHeight,
+            manualKeyboardOffsetPt: keyboardPreviewState.manualAvoidanceOffsetPt,
             onThreeFingerSwipeUp: {
                 StrataHaptics.light()
                 toggleDirectKeyboard()
@@ -928,12 +1156,12 @@ struct StreamView: View {
             .zIndex(12)
         }
 
-        // Far-Left Minimal Translucent Vertical HUD (matches UU screenshots 1-4)
+        // Far-Left Minimal Translucent Vertical HUD (respects notch & Dynamic Island safe area)
         if appState.preferences.showStatsOverlay && session.state == .streaming {
             minimalVerticalHud
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.leading, 10)
-                .padding(.top, 10)
+                .padding(.leading, max(10, safeInsets.leading + 6))
+                .padding(.top, max(10, safeInsets.top + 6))
                 .allowsHitTesting(false)
                 .zIndex(5)
         }
@@ -945,6 +1173,9 @@ struct StreamView: View {
                 editMode: $editVirtualGamepad,
                 sensitivity: appState.preferences.pointerSensitivity,
                 isPhoneLandscape: orientation.isPhone && !isIphonePortrait,
+                renderedDesktopRect: {
+                    surfaceBridge.container?.renderer?.renderedRectNormalized ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+                },
                 sendInput: session.sendInput,
                 onProfileNameChanged: { oldName, newName in
                     let matchingHosts = appState.preferences.perHostPreferences.filter {
@@ -981,6 +1212,37 @@ struct StreamView: View {
             .zIndex(10)
         }
 
+        // Mode A: Collapsible Live Input Echo & Preview-Send Strip directly above system keyboard
+        if activeKeyboardMode == .nativeIme && canControl {
+            VStack {
+                Spacer()
+                KeyboardLiveEchoBar(
+                    state: keyboardPreviewState,
+                    onSendPreviewText: { text in
+                        sendPreviewUnicodeText(text)
+                    },
+                    onDismissKeyboard: {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            selectKeyboard(.hidden)
+                        }
+                    }
+                )
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(key: KeyboardEchoBarHeightKey.self, value: geo.size.height)
+                    }
+                )
+                .padding(.bottom, max(8, keyboardInsetHeight > 0 ? keyboardInsetHeight + 4 : safeInsets.bottom + 4))
+            }
+            .onPreferenceChange(KeyboardEchoBarHeightKey.self) { h in
+                if abs(nativeEchoBarHeight - h) > 1 {
+                    nativeEchoBarHeight = h
+                }
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .zIndex(15)
+        }
+
         // Mode B: Professional Frosted Multi-Touch PC Full Keyboard
         if activeKeyboardMode == .pcFull {
             VStack {
@@ -1009,24 +1271,40 @@ struct StreamView: View {
                             appState.preferences.pcKeyboardOpacity = $0
                             appState.savePreferences()
                         }
-                    )
+                    ),
+                    previewState: keyboardPreviewState,
+                    onSendPreviewText: { text in
+                        sendPreviewUnicodeText(text)
+                    }
+                )
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(key: PcKeyboardHeightKey.self, value: geo.size.height)
+                    }
                 )
                 .padding(.bottom, max(8, safeInsets.bottom + 2))
+            }
+            .onPreferenceChange(PcKeyboardHeightKey.self) { h in
+                if abs(pcKeyboardHeight - h) > 1 {
+                    pcKeyboardHeight = h
+                }
             }
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .zIndex(15)
         }
 
-        // Non-Passthrough Backdrop Dimmer when Operation Drawer is expanded (tap closes drawer without clicking PC!)
-        if showControlCenter {
-            Color.black.opacity(0.28)
+        // Non-Passthrough Backdrop Dimmer when Operation Drawer or Popover is expanded
+        if showControlCenter || activePopover != nil {
+            Color.black.opacity(showControlCenter ? 0.28 : 0.08)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture {
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
                         showControlCenter = false
                         controlCenterPage = nil
+                        activePopover = nil
                     }
+                    scheduleRightRailCollapse()
                 }
                 .zIndex(18)
         }
@@ -1105,6 +1383,27 @@ struct StreamView: View {
         activeKeyboardMode = target
         if target == .hidden {
             keyboardInsetHeight = 0
+            keyboardPreviewState.resetOnKeyboardDismiss()
+        } else if target == .pcFull {
+            keyboardPreviewState.isDraftFieldFocused = false
+        }
+    }
+
+    private func sendPreviewUnicodeText(_ text: String) {
+        guard canControl, !text.isEmpty else { return }
+        let parts = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var events: [InputEvent] = []
+        for (index, part) in parts.enumerated() {
+            if index > 0 {
+                events.append(.keyEvent(vk: 0, scancode: 0x1C, down: true, extended: false))
+                events.append(.keyEvent(vk: 0, scancode: 0x1C, down: false, extended: false))
+            }
+            for chunk in inputTextChunks(part) {
+                events.append(.unicodeText(text: chunk))
+            }
+        }
+        if !events.isEmpty {
+            session.sendKeyboardInput(events)
         }
     }
 
@@ -1125,6 +1424,7 @@ struct StreamView: View {
             updateHardwareCapture()
         } else {
             editVirtualGamepad = false
+            activePopover = nil
             selectKeyboard(.hidden)
             releaseAllControlState()
         }
@@ -1137,8 +1437,13 @@ struct StreamView: View {
     }
 
     private func updateHardwareCapture() {
-        let localUI = activeKeyboardMode == .nativeIme || showControlCenter || editVirtualGamepad
-            || showRemoteTerminal || showFileTransfer
+        let localUI = activeKeyboardMode == .nativeIme
+            || (activeKeyboardMode == .pcFull && keyboardPreviewState.isDraftFieldFocused)
+            || showControlCenter
+            || activePopover != nil
+            || editVirtualGamepad
+            || showRemoteTerminal
+            || showFileTransfer
         hardwareInput?.capturesKeyboard = !localUI
         hardwareInput?.capturesMouse = !localUI && controlMode == .gameMouse
         hardwareInput?.capturesGamepad = !localUI

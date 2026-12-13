@@ -138,6 +138,23 @@ pub(crate) fn window_rect(hwnd: HWND) -> Option<RECT> {
     }
 }
 
+/// Resolves the screen rect of a captured window for input mapping, returning `None`
+/// while the window is minimized or hidden so non-release input is gated cleanly.
+pub fn current_window_rect_with_size(value: u64, width: u32, height: u32) -> Option<RECT> {
+    let hwnd = window_handle(value)?;
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+    }
+    let mut rect = window_rect(hwnd)?;
+    if width > 0 && height > 0 {
+        rect.right = rect.left + width as i32;
+        rect.bottom = rect.top + height as i32;
+    }
+    Some(rect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

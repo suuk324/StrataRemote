@@ -10,6 +10,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -36,6 +38,7 @@ import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -58,14 +61,19 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Gamepad
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
@@ -73,8 +81,11 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material.icons.rounded.ViewCarousel
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -94,6 +105,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -105,7 +118,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -117,22 +132,26 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.strata.remote.ActiveConnectionTarget
+import com.strata.remote.BinaryInputItem
 import com.strata.remote.ConnectionPhase
 import com.strata.remote.FilePathGuard
-import com.strata.remote.ImeStickyModifier
+import com.strata.remote.KeyboardAvoidanceMath
 import com.strata.remote.NativeImeBridge
 import com.strata.remote.NativeImeBridgeView
+import com.strata.remote.RenderedVideoViewport
 import com.strata.remote.SessionUiSnapshot
 import com.strata.remote.StrataSessionManager
 import com.strata.remote.StreamVideoCanvas
 import com.strata.remote.TerminalUiState
 import com.strata.remote.TouchControlMode
 import com.strata.remote.ui.components.FloatingMouseButtonsOverlay
-import com.strata.remote.ui.components.KeyboardShortcutBar
+import com.strata.remote.ui.components.KeyboardInputBarMode
+import com.strata.remote.ui.components.KeyboardInputPreviewState
 import com.strata.remote.ui.components.StrataBrandBadge
-import com.strata.remote.ui.components.VirtualControlStore
+import com.strata.remote.ui.components.StreamNativeImeAccessoryBar
+import com.strata.remote.ui.components.StreamPcKeyboardWithEchoBar
 import com.strata.remote.ui.components.VirtualControlsOverlay
-import com.strata.remote.ui.components.VirtualMouseSilhouetteWidget
+import com.strata.remote.ui.components.VirtualMouseSilhouette
 import com.strata.remote.ui.theme.LocalStrataPalette
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
@@ -198,20 +217,106 @@ fun StreamWorkspaceScreen(
         }
     }
 
-    val vctrlStore = remember { VirtualControlStore(context) }
-    var virtualProfile by remember { mutableStateOf(vctrlStore.loadActiveProfile()) }
+    val vProfiles by manager.virtualProfileStore.profilesFlow.collectAsState()
+    val vSelectedIdx by manager.virtualProfileStore.selectedIndexFlow.collectAsState()
+    val virtualProfile = vProfiles.getOrElse(
+        vSelectedIdx.coerceIn(0, (vProfiles.size - 1).coerceAtLeast(0)),
+    ) { manager.virtualProfileStore.currentProfile }
     var showVirtualControls by remember { mutableStateOf(false) }
     var editVirtualControls by remember { mutableStateOf(false) }
-    var showVirtualMouseSilhouette by remember { mutableStateOf(false) }
-    var showFloatingMouse by remember { mutableStateOf(false) }
+    val showVirtualMouseSilhouette = settings.showVirtualMouseSilhouette
+    val showFloatingMouse = settings.showFloatingMouseButtons
     var activeKeyboardMode by remember { mutableStateOf(ActiveKeyboardMode.HIDDEN) }
     var imeViewRef by remember { mutableStateOf<NativeImeBridgeView?>(null) }
+
+    val density = LocalDensity.current
+    val keyboardPreviewState = remember { KeyboardInputPreviewState() }
+    var nativeImeInsetPx by remember { mutableIntStateOf(0) }
+    var shortcutBarHeightPx by remember { mutableFloatStateOf(0f) }
+    var touchAnchorNormY by remember { mutableStateOf(manager.touchController.lastTouchAnchorNormY) }
+    var cursorNormY by remember { mutableFloatStateOf(manager.touchController.lastCursorNormY) }
+    var cursorMovedAtMs by remember { mutableLongStateOf(manager.touchController.lastCursorMoveMs) }
+
+    DisposableEffect(manager) {
+        manager.touchController.onTouchAnchorUpdated = { ny -> touchAnchorNormY = ny }
+        manager.touchController.onCursorMovedForAvoidance = { ny ->
+            cursorNormY = ny
+            cursorMovedAtMs = System.currentTimeMillis()
+        }
+        onDispose {
+            manager.touchController.onTouchAnchorUpdated = null
+            manager.touchController.onCursorMovedForAvoidance = null
+            manager.updateKeyboardShiftPx(0f)
+        }
+    }
+
+    LaunchedEffect(activeKeyboardMode) {
+        if (activeKeyboardMode == ActiveKeyboardMode.HIDDEN) {
+            keyboardPreviewState.resetOnKeyboardDismiss()
+            shortcutBarHeightPx = 0f
+            nativeImeInsetPx = 0
+        }
+    }
+
+    val realImeBottomPx = ComposeWindowInsets.ime.getBottom(density).toFloat()
+    val effectiveImePx = if (activeKeyboardMode == ActiveKeyboardMode.NATIVE_IME) {
+        maxOf(realImeBottomPx, nativeImeInsetPx.toFloat())
+    } else {
+        0f
+    }
+    val extraAvoidPaddingPx = with(density) { 48.dp.toPx() }
+    val targetKeyboardShiftPx = if (activeKeyboardMode != ActiveKeyboardMode.HIDDEN && snap.canControl) {
+        val vw = manager.touchController.viewWidth
+        val vh = manager.touchController.viewHeight
+        val unshiftedRect = RenderedVideoViewport.computeRenderedRect(
+            viewW = vw,
+            viewH = vh,
+            videoW = snap.videoWidth,
+            videoH = snap.videoHeight,
+            mode = settings.aspectMode,
+            zoom = videoTransform.first,
+            panX = videoTransform.second,
+            panY = videoTransform.third,
+            keyboardShiftPx = 0f,
+        )
+        val cursorMovedRecently = (System.currentTimeMillis() - cursorMovedAtMs) <= 4500L
+        val anchorNormY = KeyboardAvoidanceMath.selectAnchorNormY(
+            touchMode = settings.touchMode,
+            lastTouchAnchorNormY = touchAnchorNormY,
+            cursorNormY = cursorNormY,
+            cursorMovedRecently = cursorMovedRecently,
+        )
+        val totalObstructionPx = KeyboardAvoidanceMath.computeTotalObstructionPx(
+            imeHeightPx = effectiveImePx,
+            shortcutAndPreviewBarHeightPx = shortcutBarHeightPx,
+            extraPaddingPx = extraAvoidPaddingPx,
+        )
+        KeyboardAvoidanceMath.computeShiftPx(
+            viewHeight = vh,
+            renderedRectPx = unshiftedRect,
+            currentShiftPx = 0f,
+            anchorNormY = anchorNormY,
+            totalObstructionPx = totalObstructionPx,
+            manualOffsetPx = keyboardPreviewState.manualAvoidanceOffsetPx,
+        )
+    } else {
+        0f
+    }
+    val animatedKeyboardShiftPx by animateFloatAsState(
+        targetValue = targetKeyboardShiftPx,
+        animationSpec = tween(durationMillis = 190),
+        label = "keyboardAvoidShift",
+    )
+    LaunchedEffect(animatedKeyboardShiftPx) {
+        manager.updateKeyboardShiftPx(animatedKeyboardShiftPx)
+    }
 
     var showControlCenter by remember { mutableStateOf(false) }
     var controlCenterSubpage by remember { mutableStateOf<ControlSubpage?>(null) }
     var showModeQuickPicker by remember { mutableStateOf(false) }
-    var showStatsOverlay by remember { mutableStateOf(true) }
-    var autoCollapseRail by remember { mutableStateOf(true) }
+    var showQuickActionsPicker by remember { mutableStateOf(false) }
+    val showStatsOverlay = settings.showStatsOverlay
+    val autoCollapseRail = settings.autoCollapseRightRail
     var localMuted by remember { mutableStateOf(false) }
 
     var showFileTransferModal by remember { mutableStateOf(false) }
@@ -221,7 +326,8 @@ fun StreamWorkspaceScreen(
         showFileTransferModal ||
         showTerminalModal ||
         editVirtualControls ||
-        showModeQuickPicker
+        showModeQuickPicker ||
+        showQuickActionsPicker
 
     LaunchedEffect(anyOverlayOpen) {
         manager.setOverlaysOpen(anyOverlayOpen)
@@ -250,12 +356,13 @@ fun StreamWorkspaceScreen(
             activeKeyboardMode = ActiveKeyboardMode.HIDDEN
             editVirtualControls = false
             showModeQuickPicker = false
+            showQuickActionsPicker = false
             manager.releaseAllInputs()
         }
     }
 
-    LaunchedEffect(railExpanded, lastRailTouchMs, showControlCenter, autoCollapseRail, showModeQuickPicker) {
-        if (railExpanded && autoCollapseRail && !showControlCenter && !showModeQuickPicker) {
+    LaunchedEffect(railExpanded, lastRailTouchMs, showControlCenter, autoCollapseRail, showModeQuickPicker, showQuickActionsPicker) {
+        if (railExpanded && autoCollapseRail && !showControlCenter && !showModeQuickPicker && !showQuickActionsPicker) {
             delay(3500L)
             if (System.currentTimeMillis() - lastRailTouchMs >= 3400L) {
                 railExpanded = false
@@ -305,6 +412,7 @@ fun StreamWorkspaceScreen(
             .background(Color.Black),
     ) {
         val isPortrait = maxHeight > maxWidth
+        val isPhoneLandscape = LocalConfiguration.current.smallestScreenWidthDp < 600 && !isPortrait
 
         // 1. Hardware-accelerated TextureView Video Canvas + 240Hz Cursor + Touch/Peripheral Engine
         StreamVideoCanvas(
@@ -335,19 +443,17 @@ fun StreamWorkspaceScreen(
         // 3. Virtual Gamepad / Keymap Overlay (forces full key-up release on hide / !canControl / ControlCenter)
         if (editVirtualControls || (showVirtualControls && snap.canControl && !showControlCenter)) {
             VirtualControlsOverlay(
-                profile = virtualProfile,
+                manager = manager,
+                store = manager.virtualProfileStore,
                 editMode = editVirtualControls,
-                controller = manager.touchController,
-                onProfileChange = { updated ->
-                    virtualProfile = updated
-                    vctrlStore.saveActiveProfile(updated)
-                },
-                onExitEdit = { editVirtualControls = false },
+                showControls = showVirtualControls && snap.canControl && !showControlCenter,
+                isPhoneLandscape = isPhoneLandscape,
                 canControl = snap.canControl && !showControlCenter,
+                onExitEdit = { editVirtualControls = false },
             )
         }
 
-        // 4. Mode-linked Mouse Helpers (Silhouette in DIRECT_TOUCH; Floating Circular Buttons in TRACKPAD/GAME_MOUSE)
+        // 4. Mode-linked Mouse Helpers (Silhouette strictly in DIRECT_TOUCH; Floating Circular Buttons strictly in TRACKPAD)
         val allowMouseHelpers = snap.canControl &&
             !showControlCenter &&
             !editVirtualControls &&
@@ -355,26 +461,16 @@ fun StreamWorkspaceScreen(
             activeKeyboardMode == ActiveKeyboardMode.HIDDEN
 
         if (allowMouseHelpers && showVirtualMouseSilhouette && settings.touchMode == TouchControlMode.DIRECT_TOUCH) {
-            VirtualMouseSilhouetteWidget(
-                controller = manager.touchController,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .navigationBarsPadding()
-                    .displayCutoutPadding()
-                    .padding(16.dp),
+            VirtualMouseSilhouette(
+                manager = manager,
+                modifier = Modifier.fillMaxSize(),
             )
         }
 
-        if (allowMouseHelpers && showFloatingMouse &&
-            (settings.touchMode == TouchControlMode.TRACKPAD || settings.touchMode == TouchControlMode.GAME_MOUSE)
-        ) {
+        if (allowMouseHelpers && showFloatingMouse && settings.touchMode == TouchControlMode.TRACKPAD) {
             FloatingMouseButtonsOverlay(
-                controller = manager.touchController,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .navigationBarsPadding()
-                    .displayCutoutPadding()
-                    .padding(16.dp),
+                manager = manager,
+                modifier = Modifier.fillMaxSize(),
             )
         }
 
@@ -436,17 +532,29 @@ fun StreamWorkspaceScreen(
             }
         }
 
-        // 7. Native System IME Bridge + Accessory Bar OR PC 65% Keyboard
+        // 7. Native System IME Bridge + Live Echo Accessory Bar OR PC 65% Keyboard
         if (activeKeyboardMode == ActiveKeyboardMode.NATIVE_IME && snap.canControl) {
             NativeImeBridge(
-                active = true,
+                active = keyboardPreviewState.inputMode == KeyboardInputBarMode.DIRECT,
                 manager = manager,
-                onDismissed = { activeKeyboardMode = ActiveKeyboardMode.HIDDEN },
+                onKeyboardInsetChanged = { inset -> nativeImeInsetPx = inset },
+                onDismissed = {
+                    if (keyboardPreviewState.inputMode == KeyboardInputBarMode.DIRECT) {
+                        activeKeyboardMode = ActiveKeyboardMode.HIDDEN
+                    }
+                },
+                onComposingChanged = { composing -> keyboardPreviewState.composingText = composing },
+                onCommittedEcho = { committed -> keyboardPreviewState.appendCommittedEcho(committed) },
+                onBackspaceEcho = { keyboardPreviewState.backspaceCommittedEcho() },
                 onViewReady = { imeViewRef = it },
                 modifier = Modifier.size(1.dp),
             )
-            NativeImeAccessoryBar(
+            StreamNativeImeAccessoryBar(
                 imeView = imeViewRef,
+                previewState = keyboardPreviewState,
+                onSendPreviewText = { text ->
+                    manager.sendReliableInput(listOf(BinaryInputItem.UnicodeText(text)))
+                },
                 onSendClipboard = {
                     val cm = context.getSystemService(ClipboardManager::class.java)
                     val txt = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString().orEmpty()
@@ -456,8 +564,12 @@ fun StreamWorkspaceScreen(
                         manager.showToast("本机剪贴板暂无文本")
                     }
                 },
-                onSwitchToPcKeyboard = { activeKeyboardMode = ActiveKeyboardMode.PC_FULL },
+                onSwitchToPcKeyboard = {
+                    keyboardPreviewState.manualAvoidanceOffsetPx = 0f
+                    activeKeyboardMode = ActiveKeyboardMode.PC_FULL
+                },
                 onDismiss = { activeKeyboardMode = ActiveKeyboardMode.HIDDEN },
+                onBarHeightChangedPx = { h -> shortcutBarHeightPx = h },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .imePadding()
@@ -466,10 +578,17 @@ fun StreamWorkspaceScreen(
         }
 
         if (activeKeyboardMode == ActiveKeyboardMode.PC_FULL && snap.canControl) {
-            KeyboardShortcutBar(
+            StreamPcKeyboardWithEchoBar(
                 controller = manager.touchController,
+                previewState = keyboardPreviewState,
+                onSendPreviewText = { text ->
+                    manager.sendReliableInput(listOf(BinaryInputItem.UnicodeText(text)))
+                },
                 onClose = { activeKeyboardMode = ActiveKeyboardMode.HIDDEN },
-                onSwitchToNativeIme = { activeKeyboardMode = ActiveKeyboardMode.NATIVE_IME },
+                onSwitchToNativeIme = {
+                    keyboardPreviewState.manualAvoidanceOffsetPx = 0f
+                    activeKeyboardMode = ActiveKeyboardMode.NATIVE_IME
+                },
                 onSendClipboard = {
                     val cm = context.getSystemService(ClipboardManager::class.java)
                     val txt = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString().orEmpty()
@@ -480,6 +599,7 @@ fun StreamWorkspaceScreen(
                     }
                 },
                 onSendCtrlAltDel = { manager.sendCtrlAltDel() },
+                onBarHeightChangedPx = { h -> shortcutBarHeightPx = h },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
@@ -487,8 +607,8 @@ fun StreamWorkspaceScreen(
             )
         }
 
-        // 8. Non-Passthrough Scrim when Control Center or Quick Mode Picker is open
-        if (showControlCenter || showModeQuickPicker) {
+        // 8. Non-Passthrough Scrim when Control Center or Quick Popover is open
+        if (showControlCenter || showModeQuickPicker || showQuickActionsPicker) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -508,17 +628,24 @@ fun StreamWorkspaceScreen(
                         showControlCenter = false
                         controlCenterSubpage = null
                         showModeQuickPicker = false
+                        showQuickActionsPicker = false
                     },
             )
         }
 
-        // 9. Quick Control Mode Picker Popover (triggered by Rail/Dock 3rd button "操控")
+        // 9. Quick Control Mode Picker Popover (triggered by 3rd button "触控")
         if (showModeQuickPicker && snap.phase == ConnectionPhase.CONNECTED && !showControlCenter) {
             ControlModeQuickPopover(
                 currentMode = settings.touchMode,
                 onSelectMode = { mode ->
                     manager.updateSettings({ it.copy(touchMode = mode) })
-                    manager.showToast("已切换操控模式：${mode.label}")
+                    val label = when (mode) {
+                        TouchControlMode.TRACKPAD -> "鼠标指针"
+                        TouchControlMode.DIRECT_TOUCH -> "屏幕触控"
+                        TouchControlMode.TABLET_MULTI -> "平板触控"
+                        TouchControlMode.GAME_MOUSE -> "游戏视角"
+                    }
+                    manager.showToast("已切换触控模式：$label")
                     showModeQuickPicker = false
                 },
                 modifier = Modifier
@@ -537,21 +664,83 @@ fun StreamWorkspaceScreen(
             )
         }
 
-        // 10. Minimal 4-Button Floating Rail (Landscape Right) / Bottom Dock (Portrait)
-        if (snap.phase == ConnectionPhase.CONNECTED && !editVirtualControls) {
-            val modeIcon = when (settings.touchMode) {
-                TouchControlMode.TRACKPAD -> Icons.Rounded.Mouse
-                TouchControlMode.DIRECT_TOUCH -> Icons.Rounded.TouchApp
-                TouchControlMode.TABLET_MULTI -> Icons.Rounded.TouchApp
-                TouchControlMode.GAME_MOUSE -> Icons.Rounded.Gamepad
-            }
-            val modeShortLabel = when (settings.touchMode) {
-                TouchControlMode.TRACKPAD -> "指针"
-                TouchControlMode.DIRECT_TOUCH -> "触控"
-                TouchControlMode.TABLET_MULTI -> "平板"
-                TouchControlMode.GAME_MOUSE -> "视角"
-            }
+        // 9b. Quick Actions Popover (triggered by 4th button "快捷")
+        if (showQuickActionsPicker && snap.phase == ConnectionPhase.CONNECTED && !showControlCenter) {
+            QuickActionsPopover(
+                canControl = snap.canControl,
+                onShowDesktop = {
+                    manager.sendReliableInput(
+                        listOf(
+                            BinaryInputItem.Key(0x5B, 0x5B, down = true, extended = true),
+                            BinaryInputItem.Key(0x44, 0x20, down = true, extended = false),
+                            BinaryInputItem.Key(0x44, 0x20, down = false, extended = false),
+                            BinaryInputItem.Key(0x5B, 0x5B, down = false, extended = true),
+                        ),
+                    )
+                    showQuickActionsPicker = false
+                },
+                onAllWindows = {
+                    manager.sendReliableInput(
+                        listOf(
+                            BinaryInputItem.Key(0x5B, 0x5B, down = true, extended = true),
+                            BinaryInputItem.Key(0x09, 0x0F, down = true, extended = false),
+                            BinaryInputItem.Key(0x09, 0x0F, down = false, extended = false),
+                            BinaryInputItem.Key(0x5B, 0x5B, down = false, extended = true),
+                        ),
+                    )
+                    showQuickActionsPicker = false
+                },
+                onTaskManager = {
+                    manager.sendReliableInput(
+                        listOf(
+                            BinaryInputItem.Key(0xA2, 0x1D, down = true, extended = false),
+                            BinaryInputItem.Key(0xA0, 0x2A, down = true, extended = false),
+                            BinaryInputItem.Key(0x1B, 0x01, down = true, extended = false),
+                            BinaryInputItem.Key(0x1B, 0x01, down = false, extended = false),
+                            BinaryInputItem.Key(0xA0, 0x2A, down = false, extended = false),
+                            BinaryInputItem.Key(0xA2, 0x1D, down = false, extended = false),
+                        ),
+                    )
+                    showQuickActionsPicker = false
+                },
+                onScreenshot = {
+                    manager.captureLosslessScreenshot { }
+                    showQuickActionsPicker = false
+                },
+                onEnterPip = {
+                    if (!onEnterPip()) {
+                        manager.showToast("当前设备暂不支持画中画小窗")
+                    }
+                    showQuickActionsPicker = false
+                },
+                onRequestKeyframe = {
+                    manager.requestKeyframe(true)
+                    manager.showToast("已请求立即恢复高清关键帧")
+                    showQuickActionsPicker = false
+                },
+                onLockPc = {
+                    manager.lockRemotePc()
+                    showQuickActionsPicker = false
+                },
+                modifier = Modifier
+                    .align(if (isPortrait) Alignment.BottomCenter else Alignment.CenterEnd)
+                    .then(
+                        if (isPortrait) {
+                            Modifier
+                                .navigationBarsPadding()
+                                .padding(bottom = 80.dp, start = 16.dp, end = 16.dp)
+                        } else {
+                            Modifier
+                                .displayCutoutPadding()
+                                .padding(end = 82.dp)
+                        },
+                    ),
+            )
+        }
 
+        // 10. Unified 4-Button Floating Rail (Landscape Right) / Bottom Dock (Portrait) matching iOS W2:
+        // 操作 · 键盘 · 触控 · 快捷
+        if (snap.phase == ConnectionPhase.CONNECTED && !editVirtualControls) {
             if (isPortrait && activeKeyboardMode == ActiveKeyboardMode.HIDDEN && !showControlCenter) {
                 Surface(
                     modifier = Modifier
@@ -572,6 +761,7 @@ fun StreamWorkspaceScreen(
                     ) {
                         DockActionButton(Icons.Rounded.Tune, "操作", active = showControlCenter, modifier = Modifier.weight(1f)) {
                             showModeQuickPicker = false
+                            showQuickActionsPicker = false
                             showControlCenter = !showControlCenter
                         }
                         DockActionButton(
@@ -582,6 +772,7 @@ fun StreamWorkspaceScreen(
                         ) {
                             showControlCenter = false
                             showModeQuickPicker = false
+                            showQuickActionsPicker = false
                             if (!snap.canControl) {
                                 manager.showToast("当前为仅观看模式，无法输入键盘")
                             } else {
@@ -592,16 +783,15 @@ fun StreamWorkspaceScreen(
                                 }
                             }
                         }
-                        DockActionButton(modeIcon, modeShortLabel, active = showModeQuickPicker, modifier = Modifier.weight(1f)) {
+                        DockActionButton(Icons.Rounded.TouchApp, "触控", active = showModeQuickPicker, modifier = Modifier.weight(1f)) {
                             showControlCenter = false
+                            showQuickActionsPicker = false
                             showModeQuickPicker = !showModeQuickPicker
                         }
-                        DockActionButton(Icons.Rounded.PictureInPictureAlt, "小窗", active = false, modifier = Modifier.weight(1f)) {
+                        DockActionButton(Icons.Rounded.Bolt, "快捷", active = showQuickActionsPicker, modifier = Modifier.weight(1f)) {
                             showControlCenter = false
                             showModeQuickPicker = false
-                            if (!onEnterPip()) {
-                                manager.showToast("当前设备暂不支持画中画小窗")
-                            }
+                            showQuickActionsPicker = !showQuickActionsPicker
                         }
                     }
                 }
@@ -627,21 +817,30 @@ fun StreamWorkspaceScreen(
                             isPortraitSheet = false,
                             zoomScale = zoomScale,
                             showStatsOverlay = showStatsOverlay,
-                            onToggleStatsOverlay = { showStatsOverlay = it },
+                            onToggleStatsOverlay = { enabled ->
+                                manager.updateSettings({ it.copy(showStatsOverlay = enabled) })
+                            },
                             autoCollapseRail = autoCollapseRail,
-                            onToggleAutoCollapseRail = { autoCollapseRail = it },
+                            onToggleAutoCollapseRail = { enabled ->
+                                manager.updateSettings({ it.copy(autoCollapseRightRail = enabled) })
+                            },
                             showVirtualControls = showVirtualControls,
                             onToggleVirtualControls = { showVirtualControls = it },
                             virtualProfileName = virtualProfile.name,
+                            onSelectVirtualProfile = { },
                             onOpenVirtualEditor = {
                                 showControlCenter = false
                                 showVirtualControls = true
                                 editVirtualControls = true
                             },
                             showVirtualMouseSilhouette = showVirtualMouseSilhouette,
-                            onToggleVirtualMouseSilhouette = { showVirtualMouseSilhouette = it },
+                            onToggleVirtualMouseSilhouette = { enabled ->
+                                manager.updateSettings({ it.copy(showVirtualMouseSilhouette = enabled) })
+                            },
                             showFloatingMouse = showFloatingMouse,
-                            onToggleFloatingMouse = { showFloatingMouse = it },
+                            onToggleFloatingMouse = { enabled ->
+                                manager.updateSettings({ it.copy(showFloatingMouseButtons = enabled) })
+                            },
                             localMuted = localMuted,
                             onToggleLocalMute = {
                                 localMuted = it
@@ -716,6 +915,7 @@ fun StreamWorkspaceScreen(
                                 RailActionButton(Icons.Rounded.Tune, "操作", active = showControlCenter) {
                                     bumpRailActivity()
                                     showModeQuickPicker = false
+                                    showQuickActionsPicker = false
                                     showControlCenter = !showControlCenter
                                     if (!showControlCenter) controlCenterSubpage = null
                                 }
@@ -728,6 +928,7 @@ fun StreamWorkspaceScreen(
                                     showControlCenter = false
                                     controlCenterSubpage = null
                                     showModeQuickPicker = false
+                                    showQuickActionsPicker = false
                                     if (!snap.canControl) {
                                         manager.showToast("当前为仅观看模式，无法输入键盘")
                                     } else {
@@ -738,19 +939,19 @@ fun StreamWorkspaceScreen(
                                         }
                                     }
                                 }
-                                RailActionButton(modeIcon, modeShortLabel, active = showModeQuickPicker) {
+                                RailActionButton(Icons.Rounded.TouchApp, "触控", active = showModeQuickPicker) {
                                     bumpRailActivity()
                                     showControlCenter = false
                                     controlCenterSubpage = null
+                                    showQuickActionsPicker = false
                                     showModeQuickPicker = !showModeQuickPicker
                                 }
-                                RailActionButton(Icons.Rounded.PictureInPictureAlt, "小窗", active = false) {
+                                RailActionButton(Icons.Rounded.Bolt, "快捷", active = showQuickActionsPicker) {
                                     bumpRailActivity()
                                     showControlCenter = false
+                                    controlCenterSubpage = null
                                     showModeQuickPicker = false
-                                    if (!onEnterPip()) {
-                                        manager.showToast("当前设备暂不支持画中画小窗")
-                                    }
+                                    showQuickActionsPicker = !showQuickActionsPicker
                                 }
                             }
                         }
@@ -777,21 +978,30 @@ fun StreamWorkspaceScreen(
                         isPortraitSheet = true,
                         zoomScale = zoomScale,
                         showStatsOverlay = showStatsOverlay,
-                        onToggleStatsOverlay = { showStatsOverlay = it },
+                        onToggleStatsOverlay = { enabled ->
+                            manager.updateSettings({ it.copy(showStatsOverlay = enabled) })
+                        },
                         autoCollapseRail = autoCollapseRail,
-                        onToggleAutoCollapseRail = { autoCollapseRail = it },
+                        onToggleAutoCollapseRail = { enabled ->
+                            manager.updateSettings({ it.copy(autoCollapseRightRail = enabled) })
+                        },
                         showVirtualControls = showVirtualControls,
                         onToggleVirtualControls = { showVirtualControls = it },
                         virtualProfileName = virtualProfile.name,
+                        onSelectVirtualProfile = { },
                         onOpenVirtualEditor = {
                             showControlCenter = false
                             showVirtualControls = true
                             editVirtualControls = true
                         },
                         showVirtualMouseSilhouette = showVirtualMouseSilhouette,
-                        onToggleVirtualMouseSilhouette = { showVirtualMouseSilhouette = it },
+                        onToggleVirtualMouseSilhouette = { enabled ->
+                            manager.updateSettings({ it.copy(showVirtualMouseSilhouette = enabled) })
+                        },
                         showFloatingMouse = showFloatingMouse,
-                        onToggleFloatingMouse = { showFloatingMouse = it },
+                        onToggleFloatingMouse = { enabled ->
+                            manager.updateSettings({ it.copy(showFloatingMouseButtons = enabled) })
+                        },
                         localMuted = localMuted,
                         onToggleLocalMute = {
                             localMuted = it
@@ -998,7 +1208,7 @@ private fun ControlModeQuickPopover(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
-                "操控模式快切",
+                "触控模式",
                 color = Color.White.copy(alpha = 0.62f),
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -1026,6 +1236,80 @@ private fun ControlModeQuickPopover(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun QuickActionsPopover(
+    canControl: Boolean,
+    onShowDesktop: () -> Unit,
+    onAllWindows: () -> Unit,
+    onTaskManager: () -> Unit,
+    onScreenshot: () -> Unit,
+    onEnterPip: () -> Unit,
+    onRequestKeyframe: () -> Unit,
+    onLockPc: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p = LocalStrataPalette.current
+    Surface(
+        modifier = modifier.width(226.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xEB121622),
+        border = BorderStroke(1.dp, Color(0x2EFFFFFF)),
+        shadowElevation = 16.dp,
+    ) {
+        Column(
+            modifier = Modifier.padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                "快捷操作",
+                color = Color.White.copy(alpha = 0.62f),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+            QuickPopoverRow(Icons.Rounded.DesktopWindows, "显示桌面 (Win+D)", p.cyan, enabled = canControl, onClick = onShowDesktop)
+            QuickPopoverRow(Icons.Rounded.ViewCarousel, "所有窗口 (Win+Tab)", p.cyan, enabled = canControl, onClick = onAllWindows)
+            QuickPopoverRow(Icons.Rounded.Bolt, "任务管理器 (Ctrl+Shift+Esc)", p.warn, enabled = canControl, onClick = onTaskManager)
+            QuickPopoverRow(Icons.Rounded.CameraAlt, "无损截图", p.online, enabled = true, onClick = onScreenshot)
+            QuickPopoverRow(Icons.Rounded.PictureInPictureAlt, "小窗模式 (PiP)", p.brand, enabled = true, onClick = onEnterPip)
+            QuickPopoverRow(Icons.Rounded.Refresh, "恢复关键帧", p.cyan, enabled = true, onClick = onRequestKeyframe)
+            QuickPopoverRow(Icons.Rounded.Lock, "锁定电脑 (Win+L)", p.danger, enabled = canControl, onClick = onLockPc)
+        }
+    }
+}
+
+@Composable
+private fun QuickPopoverRow(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(9.dp),
+    ) {
+        Icon(
+            icon,
+            contentDescription = null,
+            tint = if (enabled) tint else Color.White.copy(alpha = 0.35f),
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            label,
+            color = if (enabled) Color.White else Color.White.copy(alpha = 0.38f),
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium,
+        )
     }
 }
 
@@ -1092,116 +1376,6 @@ private fun HudLine(text: String) {
         fontWeight = FontWeight.Medium,
         fontFamily = FontFamily.Monospace,
     )
-}
-
-@Composable
-private fun NativeImeAccessoryBar(
-    imeView: NativeImeBridgeView?,
-    onSendClipboard: () -> Unit,
-    onSwitchToPcKeyboard: () -> Unit,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val p = LocalStrataPalette.current
-    var stickyVersion by remember { mutableStateOf(0) }
-    val isCtrl = remember(stickyVersion, imeView) { imeView?.isStickyModifierActive(ImeStickyModifier.CTRL) == true }
-    val isAlt = remember(stickyVersion, imeView) { imeView?.isStickyModifierActive(ImeStickyModifier.ALT) == true }
-    val isShift = remember(stickyVersion, imeView) { imeView?.isStickyModifierActive(ImeStickyModifier.SHIFT) == true }
-    val isWin = remember(stickyVersion, imeView) { imeView?.isStickyModifierActive(ImeStickyModifier.WIN) == true }
-
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-        shape = RoundedCornerShape(16.dp),
-        color = Color(0xEA121622),
-        border = BorderStroke(1.dp, Color(0x2EFFFFFF)),
-        shadowElevation = 10.dp,
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Icon(Icons.Rounded.Keyboard, contentDescription = null, tint = p.cyan, modifier = Modifier.size(16.dp))
-                    Text("系统输入法直通（零延迟打中文）", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "切到 PC 65% 键盘",
-                        color = p.cyan,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(p.brand.copy(alpha = 0.22f))
-                            .clickable(onClick = onSwitchToPcKeyboard)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                    )
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(26.dp)) {
-                        Icon(Icons.Rounded.Close, contentDescription = "收起键盘", tint = Color.White, modifier = Modifier.size(16.dp))
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                ImeKeyPill("Esc", false) { imeView?.sendHardwareKeyTap(0x1B, 0x01) }
-                ImeKeyPill("Tab", false) { imeView?.sendHardwareKeyTap(0x09, 0x0F) }
-                ImeKeyPill("Ctrl", isCtrl) {
-                    imeView?.toggleStickyModifier(ImeStickyModifier.CTRL)
-                    stickyVersion++
-                }
-                ImeKeyPill("Alt", isAlt) {
-                    imeView?.toggleStickyModifier(ImeStickyModifier.ALT)
-                    stickyVersion++
-                }
-                ImeKeyPill("Shift", isShift) {
-                    imeView?.toggleStickyModifier(ImeStickyModifier.SHIFT)
-                    stickyVersion++
-                }
-                ImeKeyPill("Win", isWin) {
-                    imeView?.toggleStickyModifier(ImeStickyModifier.WIN)
-                    stickyVersion++
-                }
-                ImeKeyPill("Del", false) { imeView?.sendHardwareKeyTap(0x2E, 0x53, true) }
-                ImeKeyPill("←", false) { imeView?.sendHardwareKeyTap(0x25, 0x4B, true) }
-                ImeKeyPill("↑", false) { imeView?.sendHardwareKeyTap(0x26, 0x48, true) }
-                ImeKeyPill("↓", false) { imeView?.sendHardwareKeyTap(0x28, 0x50, true) }
-                ImeKeyPill("→", false) { imeView?.sendHardwareKeyTap(0x27, 0x4D, true) }
-                ImeKeyPill("粘贴剪贴板", false, onSendClipboard)
-            }
-        }
-    }
-}
-
-@Composable
-private fun ImeKeyPill(
-    label: String,
-    active: Boolean,
-    onClick: () -> Unit,
-) {
-    val p = LocalStrataPalette.current
-    Box(
-        modifier = Modifier
-            .height(29.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (active) p.brand else Color(0x24FFFFFF))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-    }
 }
 
 @Composable
@@ -1479,11 +1653,16 @@ private fun FileTransferContent(
     snap: SessionUiSnapshot,
 ) {
     val p = LocalStrataPalette.current
+    var subTab by remember { mutableIntStateOf(0) } // 0 = Browse, 1 = History
+    var selectedPaths by remember(snap.remotePath) { mutableStateOf(setOf<String>()) }
     val uploadPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) manager.uploadUriToRemote(uri)
     }
+
+    val selectableFiles = snap.remoteFiles.filter { !it.isDir }
+    val selectedEntries = selectableFiles.filter { it.path in selectedPaths }
 
     Column(
         modifier = Modifier
@@ -1491,62 +1670,20 @@ private fun FileTransferContent(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(
-                onClick = {
-                    val norm = snap.remotePath.replace('\\', '/').trimEnd('/')
-                    val parent = norm.substringBeforeLast('/', "")
-                    manager.browseRemotePath(parent)
-                },
-            ) {
-                Icon(Icons.Rounded.ArrowUpward, contentDescription = "上级目录", tint = p.textPrimary)
-            }
-            Text(
-                snap.remotePath.ifBlank { "此电脑 / 主目录" },
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-                color = p.textPrimary,
+        TabRow(selectedTabIndex = subTab, containerColor = p.surface2, modifier = Modifier.clip(RoundedCornerShape(12.dp))) {
+            Tab(
+                selected = subTab == 0,
+                onClick = { subTab = 0 },
+                text = { Text("电脑文件浏览", fontSize = 12.5.sp) },
             )
-            IconButton(onClick = { manager.browseRemotePath(snap.remotePath) }) {
-                Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = p.brand)
-            }
-            Button(
-                onClick = { uploadPicker.launch(arrayOf("*/*")) },
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-            ) {
-                Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("上传", fontSize = 12.sp)
-            }
-        }
-
-        Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = p.surface2,
-            border = BorderStroke(1.dp, p.border),
-        ) {
-            val saveDirText = snap.hostFileSaveDir.ifBlank { "主机默认接收目录" }
-            Text(
-                "上传文件将自动保存至电脑默认接收目录：$saveDirText",
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                fontSize = 11.5.sp,
-                color = p.textSecondary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
+            Tab(
+                selected = subTab == 1,
+                onClick = { subTab = 1 },
+                text = { Text("传输记录 (${snap.transferHistory.size})", fontSize = 12.5.sp) },
             )
         }
 
-        // .part Resumable Transfer Card
+        // .part Resumable Transfer Card (visible across both tabs when active)
         snap.activeTransfer?.let { tx ->
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -1574,7 +1711,10 @@ private fun FileTransferContent(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                if (tx.isUpload) "支持分块断点续传" else "支持 .part 断点续传与 SHA-256 校验",
+                                buildString {
+                                    append(if (tx.isUpload) "支持分块断点续传" else "支持 .part 断点续传与 SHA-256 校验")
+                                    if (snap.downloadQueueCount > 0) append(" · 队列待传输 ${snap.downloadQueueCount} 项")
+                                },
                                 fontSize = 10.5.sp,
                                 color = p.textSecondary,
                             )
@@ -1636,51 +1776,231 @@ private fun FileTransferContent(
             }
         }
 
-        if (snap.fileListLoading) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        }
-        snap.fileError?.let { err ->
-            Text(err, color = p.danger, fontSize = 12.sp)
-        }
+        if (subTab == 0) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = {
+                        val norm = snap.remotePath.replace('\\', '/').trimEnd('/')
+                        val parent = norm.substringBeforeLast('/', "")
+                        manager.browseRemotePath(parent)
+                    },
+                ) {
+                    Icon(Icons.Rounded.ArrowUpward, contentDescription = "上级目录", tint = p.textPrimary)
+                }
+                Text(
+                    snap.remotePath.ifBlank { "此电脑 / 主目录" },
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    color = p.textPrimary,
+                )
+                if (selectableFiles.isNotEmpty()) {
+                    val allSelected = selectedPaths.size == selectableFiles.size
+                    TextButton(
+                        onClick = {
+                            selectedPaths = if (allSelected) emptySet() else selectableFiles.map { it.path }.toSet()
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp),
+                    ) {
+                        Text(if (allSelected) "取消全选" else "全选", fontSize = 12.sp, color = p.brand)
+                    }
+                }
+                IconButton(onClick = { manager.browseRemotePath(snap.remotePath) }) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = p.brand)
+                }
+                Button(
+                    onClick = { uploadPicker.launch(arrayOf("*/*")) },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("上传", fontSize = 12.sp)
+                }
+            }
 
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            items(snap.remoteFiles) { entry ->
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = p.surface2,
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = p.surface2,
+                border = BorderStroke(1.dp, p.border),
+            ) {
+                val saveDirText = snap.hostFileSaveDir.ifBlank { "主机默认接收目录" }
+                Text(
+                    "上传文件将自动保存至电脑默认接收目录：$saveDirText",
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable {
-                            if (entry.isDir) {
-                                manager.browseRemotePath(entry.path)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    fontSize = 11.5.sp,
+                    color = p.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (snap.fileListLoading) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            snap.fileError?.let { err ->
+                Text(err, color = p.danger, fontSize = 12.sp)
+            }
+
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(snap.remoteFiles) { entry ->
+                    val checked = entry.path in selectedPaths
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (checked) p.brand.copy(alpha = 0.14f) else p.surface2,
+                        border = if (checked) BorderStroke(1.dp, p.brand.copy(alpha = 0.45f)) else null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                if (entry.isDir) {
+                                    manager.browseRemotePath(entry.path)
+                                } else {
+                                    selectedPaths = if (checked) {
+                                        selectedPaths - entry.path
+                                    } else {
+                                        selectedPaths + entry.path
+                                    }
+                                }
+                            },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (!entry.isDir) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { next ->
+                                        selectedPaths = if (next) {
+                                            selectedPaths + entry.path
+                                        } else {
+                                            selectedPaths - entry.path
+                                        }
+                                    },
+                                )
                             } else {
-                                manager.downloadRemoteFile(entry)
+                                Icon(
+                                    Icons.Rounded.Folder,
+                                    contentDescription = null,
+                                    tint = p.warn,
+                                    modifier = Modifier.padding(horizontal = 6.dp),
+                                )
                             }
-                        },
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(entry.name, fontSize = 13.sp, color = p.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    if (entry.isDir) "文件夹 · 点击进入" else FilePathGuard.formatBytes(entry.sizeBytes),
+                                    fontSize = 11.sp,
+                                    color = p.textSecondary,
+                                )
+                            }
+                            if (!entry.isDir) {
+                                IconButton(
+                                    onClick = { manager.downloadRemoteFile(entry) },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = "单个下载", tint = p.brand, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (selectedEntries.isNotEmpty()) {
+                val totalSelectedBytes = selectedEntries.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = p.brand.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, p.brand.copy(alpha = 0.4f)),
                 ) {
                     Row(
-                        modifier = Modifier.padding(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Icon(
-                            if (entry.isDir) Icons.Rounded.Folder else Icons.AutoMirrored.Rounded.InsertDriveFile,
-                            contentDescription = null,
-                            tint = if (entry.isDir) p.warn else p.cyan,
+                        Text(
+                            "已选 ${selectedEntries.size} 项 (${FilePathGuard.formatBytes(totalSelectedBytes)})",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p.textPrimary,
                         )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(entry.name, fontSize = 13.sp, color = p.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                if (entry.isDir) "文件夹" else FilePathGuard.formatBytes(entry.sizeBytes),
-                                fontSize = 11.sp,
-                                color = p.textSecondary,
-                            )
+                        Button(
+                            onClick = {
+                                manager.enqueueRemoteDownloads(selectedEntries)
+                                selectedPaths = emptySet()
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("立即下载 (${selectedEntries.size})", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
-                        if (!entry.isDir) {
-                            Icon(Icons.Rounded.Download, contentDescription = "下载", tint = p.brand, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        } else {
+            if (snap.transferHistory.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Rounded.History, contentDescription = null, tint = p.textSecondary.copy(alpha = 0.6f), modifier = Modifier.size(34.dp))
+                        Text("暂无本次会话的文件传输记录", color = p.textSecondary, fontSize = 13.sp)
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(snap.transferHistory, key = { it.id }) { item ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = p.surface2,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    if (item.isUpload) Icons.Rounded.Upload else Icons.Rounded.Download,
+                                    contentDescription = null,
+                                    tint = if (item.completed) p.online else p.danger,
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(item.name, fontSize = 13.sp, color = p.textPrimary, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        "${if (item.isUpload) "上传" else "下载"} · ${FilePathGuard.formatBytes(item.totalBytes)}" +
+                                            if (item.error != null) " · ${item.error}" else " · 已完成",
+                                        fontSize = 11.sp,
+                                        color = if (item.completed) p.textSecondary else p.danger,
+                                    )
+                                    item.savedLocalPath?.let { path ->
+                                        Text(path, fontSize = 10.sp, color = p.textSecondary.copy(alpha = 0.72f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
                         }
                     }
                 }

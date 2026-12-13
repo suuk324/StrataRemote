@@ -42,11 +42,7 @@ impl HostSession {
         let (clip_tx, clip_rx) = mpsc::channel(16);
         let initial_route = wire.route();
         let bitrate_limit = profile.bitrate_kbps.clamp(500, 50_000);
-        let effective_bitrate = if initial_route == Route::Lan {
-            bitrate_limit
-        } else {
-            bitrate_limit.min(12_000)
-        };
+        let effective_bitrate = initial_route_bitrate(initial_route, bitrate_limit);
         let mut initial_profile = profile.clone();
         initial_profile.bitrate_kbps = effective_bitrate;
         let capture = if profile.mode == StreamMode::Stream {
@@ -269,6 +265,10 @@ impl HostSession {
                             self.current_route = route.current_route();
                             if self.current_route == Route::Lan {
                                 self.effective_bitrate = self.bitrate_limit;
+                            } else if self.current_route == Route::Wan {
+                                self.effective_bitrate = self
+                                    .bitrate_limit
+                                    .min(self.effective_bitrate.max(16_000));
                             }
                             self.update_bitrate();
                             let mtu = route.current_route().mtu();

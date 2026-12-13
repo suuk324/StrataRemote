@@ -104,4 +104,92 @@ final class TouchEngineTests: XCTestCase {
         XCTAssertEqual(tilted.0, 45)
         XCTAssertEqual(tilted.1, 0)
     }
+
+    func testBlackBarStrictMappingAndTwoFingerGuard() {
+        let viewSize = CGSize(width: 1000, height: 500)
+        let letterboxedRect = CGRect(x: 0.125, y: 0.0, width: 0.75, height: 1.0)
+
+        // Left & right black bars MUST return nil (never emit fallback clicks!)
+        XCTAssertNil(DesktopCoordinateMapper.mapStrictViewPoint(CGPoint(x: 50, y: 250), in: viewSize, renderedRectNormalized: letterboxedRect))
+        XCTAssertNil(DesktopCoordinateMapper.resolveDirectTouchTwoFingerTap(centroid: CGPoint(x: 50, y: 250), in: viewSize, renderedRectNormalized: letterboxedRect))
+        XCTAssertNil(DesktopCoordinateMapper.resolveDirectTouchTwoFingerTap(centroid: CGPoint(x: 950, y: 250), in: viewSize, renderedRectNormalized: letterboxedRect))
+
+        // Inside desktop viewport maps accurately
+        let center = DesktopCoordinateMapper.resolveDirectTouchTwoFingerTap(
+            centroid: CGPoint(x: 500, y: 250),
+            in: viewSize,
+            renderedRectNormalized: letterboxedRect
+        )
+        XCTAssertEqual(center?.0, 32768)
+        XCTAssertEqual(center?.1, 32768)
+    }
+
+    func testKeyboardAvoidanceDualAnchorAndObstructionMath() {
+        // Touch mode always prefers lastTouchAnchorNormY even if cursor moved recently
+        XCTAssertEqual(
+            KeyboardAvoidanceMath.selectAnchorNormY(
+                isTouchMode: true,
+                lastTouchAnchorNormY: 0.85,
+                cursorNormY: 0.25,
+                cursorMovedRecently: true
+            ),
+            0.85,
+            accuracy: 0.001
+        )
+        // Trackpad mode follows cursor when mouse moved recently
+        XCTAssertEqual(
+            KeyboardAvoidanceMath.selectAnchorNormY(
+                isTouchMode: false,
+                lastTouchAnchorNormY: 0.85,
+                cursorNormY: 0.30,
+                cursorMovedRecently: true
+            ),
+            0.30,
+            accuracy: 0.001
+        )
+
+        let viewHeight: CGFloat = 400
+        let obstruction = KeyboardAvoidanceMath.computeTotalObstructionHeight(
+            systemKeyboardHeight: 162,
+            shortcutOrPreviewHeight: 48,
+            accessoryPadding: 48
+        )
+        XCTAssertEqual(obstruction, 258)
+
+        let unshiftedRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let shift = KeyboardAvoidanceMath.computeShiftNdcY(
+            viewHeight: viewHeight,
+            renderedRectNormalized: unshiftedRect,
+            renderedKeyboardShiftNdcY: 0,
+            anchorNormY: 0.80,
+            obstructionHeight: obstruction,
+            manualOffsetPt: 0
+        )
+        XCTAssertGreaterThan(shift, 0.8)
+
+        // Verify coordinate accuracy after shifting viewport upward by `shift`
+        let shiftedRect = CGRect(x: 0, y: -CGFloat(shift) * 0.5, width: 1, height: 1)
+        let visibleBottom = viewHeight - obstruction
+        let shiftedAnchorY = (shiftedRect.minY + shiftedRect.height * 0.80) * viewHeight
+        XCTAssertLessThan(shiftedAnchorY, visibleBottom)
+
+        let mapped = DesktopCoordinateMapper.mapStrictViewPoint(
+            CGPoint(x: 400, y: shiftedAnchorY),
+            in: CGSize(width: 800, height: viewHeight),
+            renderedRectNormalized: shiftedRect
+        )
+        XCTAssertNotNil(mapped)
+        XCTAssertEqual(Double(mapped?.1 ?? 0) / 65535.0, 0.80, accuracy: 0.002)
+
+        // Manual upward nudge increases shift cleanly while clamped inside desktop bounds
+        let nudgedUp = KeyboardAvoidanceMath.computeShiftNdcY(
+            viewHeight: viewHeight,
+            renderedRectNormalized: unshiftedRect,
+            renderedKeyboardShiftNdcY: 0,
+            anchorNormY: 0.20,
+            obstructionHeight: obstruction,
+            manualOffsetPt: 56
+        )
+        XCTAssertGreaterThan(nudgedUp, 0.25)
+    }
 }

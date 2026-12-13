@@ -21,6 +21,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 
 enum class ImeStickyModifier(val vk: Int, val scan: Int, val extended: Boolean) {
     CTRL(0xA2, 0x1D, false),
@@ -218,6 +220,9 @@ class NativeImeBridgeView(context: Context) : View(context) {
     var onKeyboardInsetChanged: ((Int) -> Unit)? = null
     var onImeDismissed: (() -> Unit)? = null
     var onUnhandledKeyEvent: ((KeyEvent) -> Boolean)? = null
+    var onComposingTextChanged: ((String) -> Unit)? = null
+    var onCommittedTextEcho: ((String) -> Unit)? = null
+    var onBackspaceEcho: (() -> Unit)? = null
 
     private val dispatcher = ImeCommitDispatcher { items ->
         sendReliableInput?.invoke(items)
@@ -228,6 +233,12 @@ class NativeImeBridgeView(context: Context) : View(context) {
         isFocusableInTouchMode = true
         alpha = 0f
 
+        ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
+            val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            val imeBottom = if (imeVisible) insets.getInsets(WindowInsetsCompat.Type.ime()).bottom else 0
+            notifyKeyboardInsetPx(imeBottom)
+            insets
+        }
         viewTreeObserver.addOnGlobalLayoutListener {
             reportKeyboardHeightIfChanged()
         }
@@ -317,6 +328,13 @@ class NativeImeBridgeView(context: Context) : View(context) {
             listOf(BinaryInputItem.Key(mapped.vk, mapped.scan, isDown, mapped.extended)),
         )
         if (!isDown) {
+            if (keyCode == KeyEvent.KEYCODE_DEL) {
+                onBackspaceEcho?.invoke()
+            } else if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                onCommittedTextEcho?.invoke("↵")
+            } else if (keyCode == KeyEvent.KEYCODE_TAB) {
+                onCommittedTextEcho?.invoke("⇥")
+            }
             dispatcher.releaseAllStickyModifiers()
         }
         return true
@@ -337,12 +355,17 @@ class NativeImeBridgeView(context: Context) : View(context) {
             val diff = root.height - visibleRect.bottom
             if (diff > root.height * 0.15f) diff else 0
         }
+        notifyKeyboardInsetPx(insetPx)
+    }
+
+    private fun notifyKeyboardInsetPx(insetPx: Int) {
         if (insetPx != lastReportedInsetPx) {
             val prev = lastReportedInsetPx
             lastReportedInsetPx = insetPx
             onKeyboardInsetChanged?.invoke(insetPx)
             if (prev > 0 && insetPx == 0 && imeActive) {
                 imeActive = false
+                onComposingTextChanged?.invoke("")
                 dispatcher.releaseAllStickyModifiers()
                 onImeDismissed?.invoke()
             }
@@ -366,6 +389,24 @@ class NativeImeBridgeView(context: Context) : View(context) {
             return res
         }
 
+        override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            val ok = super.setComposingText(text, newCursorPosition)
+            onComposingTextChanged?.invoke(text?.toString().orEmpty())
+            return ok
+        }
+
+        override fun setComposingRegion(start: Int, end: Int): Boolean {
+            val ok = super.setComposingRegion(start, end)
+            val compStart = getComposingSpanStart(editableBuffer)
+            val compEnd = getComposingSpanEnd(editableBuffer)
+            if (compStart >= 0 && compEnd >= compStart && compEnd <= editableBuffer.length) {
+                onComposingTextChanged?.invoke(editableBuffer.subSequence(compStart, compEnd).toString())
+            } else {
+                onComposingTextChanged?.invoke("")
+            }
+            return ok
+        }
+
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
             val ok = super.commitText(text, newCursorPosition)
             if (batchDepth == 0) flushCommittedBufferIfReady()
@@ -374,6 +415,7 @@ class NativeImeBridgeView(context: Context) : View(context) {
 
         override fun finishComposingText(): Boolean {
             val ok = super.finishComposingText()
+            onComposingTextChanged?.invoke("")
             if (batchDepth == 0) flushCommittedBufferIfReady()
             return ok
         }
@@ -382,6 +424,7 @@ class NativeImeBridgeView(context: Context) : View(context) {
             if (editableBuffer.isEmpty() && beforeLength > 0) {
                 repeat(beforeLength.coerceAtMost(8)) {
                     dispatcher.dispatchHardwareKeyTap(0x08, 0x0E, extended = false)
+                    onBackspaceEcho?.invoke()
                 }
                 return true
             }
@@ -417,6 +460,8 @@ class NativeImeBridgeView(context: Context) : View(context) {
             val committed = editableBuffer.toString()
             editableBuffer.clear()
             imm?.updateSelection(this@NativeImeBridgeView, 0, 0, -1, -1)
+            onComposingTextChanged?.invoke("")
+            onCommittedTextEcho?.invoke(committed)
             dispatcher.dispatchCommittedText(committed)
         }
     }
@@ -429,6 +474,9 @@ fun NativeImeBridge(
     modifier: Modifier = Modifier,
     onKeyboardInsetChanged: (Int) -> Unit = {},
     onDismissed: () -> Unit = {},
+    onComposingChanged: (String) -> Unit = {},
+    onCommittedEcho: (String) -> Unit = {},
+    onBackspaceEcho: () -> Unit = {},
     onViewReady: ((NativeImeBridgeView) -> Unit)? = null,
 ) {
     var viewRef by remember { mutableStateOf<NativeImeBridgeView?>(null) }
@@ -448,6 +496,9 @@ fun NativeImeBridge(
                 this.onKeyboardInsetChanged = onKeyboardInsetChanged
                 this.onImeDismissed = onDismissed
                 this.onUnhandledKeyEvent = { ev -> manager.touchController.onKeyEvent(ev) }
+                this.onComposingTextChanged = onComposingChanged
+                this.onCommittedTextEcho = onCommittedEcho
+                this.onBackspaceEcho = onBackspaceEcho
                 viewRef = this
                 onViewReady?.invoke(this)
             }
@@ -458,6 +509,9 @@ fun NativeImeBridge(
             view.onKeyboardInsetChanged = onKeyboardInsetChanged
             view.onImeDismissed = onDismissed
             view.onUnhandledKeyEvent = { ev -> manager.touchController.onKeyEvent(ev) }
+            view.onComposingTextChanged = onComposingChanged
+            view.onCommittedTextEcho = onCommittedEcho
+            view.onBackspaceEcho = onBackspaceEcho
             view.setImeActive(active)
         },
     )

@@ -76,12 +76,350 @@ pub enum CaptureCommand {
     Display(u32),
     Window(u64),
     Sources,
-    Input(Vec<InputEvent>),
     Release,
-    InputKeepalive,
     SetClipboard(String),
     GetClipboard,
     Lock,
+}
+
+pub(crate) enum InputThreadCommand {
+    Apply(Vec<InputEvent>),
+    ReleaseAll,
+    SetDisplayRect(windows::Win32::Foundation::RECT),
+    SetWindow(Option<u64>),
+    SetAllowInput(bool),
+    Keepalive,
+    Shutdown,
+}
+
+pub(crate) trait InputTarget {
+    fn set_display_rect(&mut self, rect: windows::Win32::Foundation::RECT);
+    fn apply_events(&mut self, events: &[InputEvent]);
+    fn release_all(&mut self);
+    fn has_active_inputs(&self) -> bool;
+    fn submit_gamepad(&mut self, report: XUsbReport, connect_if_missing: bool) -> bool;
+    fn has_gamepad(&self) -> bool;
+    fn drop_gamepad(&mut self) -> bool;
+    fn poll_haptics(&mut self) -> Option<(u8, u8)>;
+    fn query_window_rect(
+        &self,
+        hwnd: u64,
+        width: u32,
+        height: u32,
+    ) -> Option<windows::Win32::Foundation::RECT>;
+}
+
+struct RealInputTarget {
+    injector: InputInjector,
+    gamepad: Option<VirtualGamepadBridge>,
+    gamepad_retry: Instant,
+}
+
+impl RealInputTarget {
+    fn new(rect: windows::Win32::Foundation::RECT) -> Self {
+        Self {
+            injector: InputInjector::new(rect),
+            gamepad: None,
+            gamepad_retry: Instant::now(),
+        }
+    }
+}
+
+impl InputTarget for RealInputTarget {
+    fn set_display_rect(&mut self, rect: windows::Win32::Foundation::RECT) {
+        self.injector.set_display_rect(rect);
+    }
+
+    fn apply_events(&mut self, events: &[InputEvent]) {
+        self.injector.apply_events(events);
+    }
+
+    fn release_all(&mut self) {
+        self.injector.release_all();
+    }
+
+    fn has_active_inputs(&self) -> bool {
+        self.injector.has_active_inputs()
+    }
+
+    fn submit_gamepad(&mut self, report: XUsbReport, connect_if_missing: bool) -> bool {
+        if self.gamepad.is_none() && connect_if_missing && Instant::now() >= self.gamepad_retry {
+            self.gamepad = VirtualGamepadBridge::connect().ok();
+            self.gamepad_retry = Instant::now() + Duration::from_secs(3);
+        }
+        if let Some(bridge) = &mut self.gamepad {
+            let _ = bridge.submit_state(report);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn has_gamepad(&self) -> bool {
+        self.gamepad.is_some()
+    }
+
+    fn drop_gamepad(&mut self) -> bool {
+        self.gamepad
+            .take()
+            .is_some_and(|bridge| bridge.is_rumbling())
+    }
+
+    fn poll_haptics(&mut self) -> Option<(u8, u8)> {
+        self.gamepad
+            .as_mut()
+            .and_then(|bridge| bridge.poll_haptics())
+            .map(|h| (h.left_motor, h.right_motor))
+    }
+
+    fn query_window_rect(
+        &self,
+        hwnd: u64,
+        width: u32,
+        height: u32,
+    ) -> Option<windows::Win32::Foundation::RECT> {
+        lumadesk_capture::current_window_rect_with_size(hwnd, width, height)
+    }
+}
+
+fn spawn_input_thread<T: InputTarget + Send + 'static>(
+    mut target: T,
+    tx: mpsc::Sender<CaptureFrame>,
+    stop: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+    allow_input: Arc<AtomicBool>,
+    initial_rect: windows::Win32::Foundation::RECT,
+) -> Result<(
+    std::sync::mpsc::SyncSender<InputThreadCommand>,
+    std::thread::JoinHandle<()>,
+)> {
+    let (input_tx, rx) = std::sync::mpsc::sync_channel::<InputThreadCommand>(512);
+    let thread = std::thread::Builder::new()
+        .name("strata-v5-input".into())
+        .spawn(move || {
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            }
+            run_input_loop(
+                &mut target,
+                rx,
+                &tx,
+                &stop,
+                &release,
+                &allow_input,
+                initial_rect,
+            );
+        })?;
+    Ok((input_tx, thread))
+}
+
+struct InputLoopState<'a, T: InputTarget> {
+    target: &'a mut T,
+    tx: &'a mpsc::Sender<CaptureFrame>,
+    allow_input: &'a AtomicBool,
+    window: Option<u64>,
+    window_size: (u32, u32),
+    allow_input_control: bool,
+    last_input: Instant,
+    last_pad_input: Instant,
+    last_haptics_poll: Instant,
+    inactivity_pending: bool,
+}
+
+impl<'a, T: InputTarget> InputLoopState<'a, T> {
+    fn do_release_all(&mut self) {
+        self.target.release_all();
+        self.inactivity_pending = false;
+        if self.target.drop_gamepad() {
+            let _ = self.tx.try_send(CaptureFrame::Haptics(0, 0));
+        }
+    }
+
+    fn process_cmd(&mut self, cmd: InputThreadCommand, skip_apply: bool) -> bool {
+        match cmd {
+            InputThreadCommand::Shutdown => return true,
+            InputThreadCommand::SetDisplayRect(rect) => {
+                self.window_size = (
+                    (rect.right - rect.left).max(0) as u32,
+                    (rect.bottom - rect.top).max(0) as u32,
+                );
+                self.target.set_display_rect(rect);
+            }
+            InputThreadCommand::SetWindow(next_window) => {
+                self.window = next_window;
+            }
+            InputThreadCommand::SetAllowInput(allowed) => {
+                let was_allowed = self.allow_input_control;
+                self.allow_input_control = allowed;
+                if was_allowed && !allowed {
+                    self.do_release_all();
+                }
+            }
+            InputThreadCommand::ReleaseAll => {
+                self.do_release_all();
+            }
+            InputThreadCommand::Keepalive => {
+                if self.allow_input_control && self.allow_input.load(Ordering::Acquire) {
+                    self.last_input = Instant::now();
+                }
+            }
+            InputThreadCommand::Apply(events) => {
+                if skip_apply
+                    || !self.allow_input_control
+                    || !self.allow_input.load(Ordering::Acquire)
+                {
+                    return false;
+                }
+                let window_rect = self.window.map(|hwnd| {
+                    self.target
+                        .query_window_rect(hwnd, self.window_size.0, self.window_size.1)
+                });
+                let (events, resolved_rect) = filter_input_for_window(events, window_rect);
+                if let Some(rect) = resolved_rect {
+                    self.target.set_display_rect(rect);
+                }
+                if events.is_empty() {
+                    return false;
+                }
+                let mut input_start = 0;
+                for (index, event) in events.iter().enumerate() {
+                    if let InputEvent::GamepadState {
+                        buttons,
+                        lt,
+                        rt,
+                        lx,
+                        ly,
+                        rx,
+                        ry,
+                    } = *event
+                    {
+                        if index > input_start {
+                            self.target.apply_events(&events[input_start..index]);
+                        }
+                        input_start = index + 1;
+                        let submitted = self.target.submit_gamepad(
+                            XUsbReport {
+                                buttons,
+                                left_trigger: lt,
+                                right_trigger: rt,
+                                thumb_lx: lx,
+                                thumb_ly: ly,
+                                thumb_rx: rx,
+                                thumb_ry: ry,
+                            },
+                            !event.is_release(),
+                        );
+                        if submitted {
+                            self.last_pad_input = Instant::now();
+                        }
+                    }
+                }
+                if input_start < events.len() {
+                    self.target.apply_events(&events[input_start..]);
+                }
+                self.last_input = Instant::now();
+                self.inactivity_pending = self.target.has_active_inputs();
+            }
+        }
+        false
+    }
+}
+
+fn run_input_loop<T: InputTarget>(
+    target: &mut T,
+    rx: std::sync::mpsc::Receiver<InputThreadCommand>,
+    tx: &mpsc::Sender<CaptureFrame>,
+    stop: &AtomicBool,
+    release: &AtomicBool,
+    allow_input: &AtomicBool,
+    initial_rect: windows::Win32::Foundation::RECT,
+) {
+    let now = Instant::now();
+    let mut state = InputLoopState {
+        target,
+        tx,
+        allow_input,
+        window: None,
+        window_size: (
+            (initial_rect.right - initial_rect.left).max(0) as u32,
+            (initial_rect.bottom - initial_rect.top).max(0) as u32,
+        ),
+        allow_input_control: allow_input.load(Ordering::Acquire),
+        last_input: now,
+        last_pad_input: now,
+        last_haptics_poll: now,
+        inactivity_pending: false,
+    };
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let release_pending = release.swap(false, Ordering::AcqRel);
+        let live_allow = state.allow_input.load(Ordering::Acquire);
+        if !live_allow && state.allow_input_control {
+            state.allow_input_control = false;
+            state.do_release_all();
+        } else if release_pending {
+            state.do_release_all();
+        }
+
+        while let Ok(cmd) = rx.try_recv() {
+            if state.process_cmd(cmd, release_pending) {
+                state.do_release_all();
+                return;
+            }
+        }
+
+        if state.inactivity_pending && state.last_input.elapsed() > Duration::from_secs(3) {
+            state.do_release_all();
+        }
+        if state.target.has_gamepad() && state.last_pad_input.elapsed() > Duration::from_millis(750) {
+            if state.target.drop_gamepad() {
+                let _ = state.tx.try_send(CaptureFrame::Haptics(0, 0));
+            }
+        }
+        if state.target.has_gamepad()
+            && state.last_haptics_poll.elapsed() >= Duration::from_millis(12)
+        {
+            state.last_haptics_poll = Instant::now();
+            if let Some((large, small)) = state.target.poll_haptics() {
+                let _ = state.tx.try_send(CaptureFrame::Haptics(large, small));
+            }
+        }
+
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let next_cmd = if state.target.has_gamepad() || state.inactivity_pending {
+            match rx.recv_timeout(Duration::from_millis(16)) {
+                Ok(cmd) => Some(cmd),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(std::sync::mpsc::RecvError) => break,
+            }
+        };
+
+        if let Some(cmd) = next_cmd {
+            let rel = release.swap(false, Ordering::AcqRel);
+            if rel {
+                state.do_release_all();
+            }
+            if state.process_cmd(cmd, rel) {
+                break;
+            }
+        }
+    }
+
+    state.do_release_all();
 }
 
 pub struct CaptureWorker {
@@ -89,10 +427,13 @@ pub struct CaptureWorker {
     pub audio: Option<mpsc::Receiver<(u32, Vec<u8>)>>,
     pub video: tokio::sync::watch::Receiver<Option<Arc<CapturedVideo>>>,
     commands: mpsc::Sender<CaptureCommand>,
+    input_tx: std::sync::mpsc::SyncSender<InputThreadCommand>,
     policy: tokio::sync::watch::Sender<lumadesk_net::HostSettings>,
+    allow_input: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    input_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CaptureWorker {
@@ -101,11 +442,22 @@ impl CaptureWorker {
         let (audio_tx, audio) = mpsc::channel(256);
         let (video_tx, video) = tokio::sync::watch::channel(None);
         let (commands, rx) = mpsc::channel(128);
-        let (policy, settings) = tokio::sync::watch::channel(server.store.settings());
+        let init_settings = server.store.settings();
+        let allow_input = Arc::new(AtomicBool::new(init_settings.allow_input_control));
+        let (policy, settings) = tokio::sync::watch::channel(init_settings);
         let stop = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
+        let default_rect = windows::Win32::Foundation::RECT::default();
+        let (input_tx, input_thread) = spawn_input_thread(
+            RealInputTarget::new(default_rect),
+            tx.clone(),
+            stop.clone(),
+            release.clone(),
+            allow_input.clone(),
+            default_rect,
+        )?;
         let worker_stop = stop.clone();
-        let worker_release = release.clone();
+        let worker_input_tx = input_tx.clone();
         let thread = std::thread::Builder::new()
             .name("strata-v5-capture".into())
             .spawn(move || {
@@ -118,9 +470,10 @@ impl CaptureWorker {
                     video_tx,
                     settings,
                     rx,
+                    worker_input_tx.clone(),
                     worker_stop,
-                    worker_release,
                 );
+                let _ = worker_input_tx.try_send(InputThreadCommand::Shutdown);
                 if let Err(error) = result {
                     let _ = tx.try_send(CaptureFrame::Failed(format!("{error:#}")));
                 }
@@ -133,14 +486,28 @@ impl CaptureWorker {
             audio: Some(audio),
             video,
             commands,
+            input_tx,
             policy,
+            allow_input,
             stop,
             release,
             thread: Some(thread),
+            input_thread: Some(input_thread),
         })
     }
 
     pub fn update_policy(&self, settings: lumadesk_net::HostSettings) {
+        let prev = self
+            .allow_input
+            .swap(settings.allow_input_control, Ordering::AcqRel);
+        if prev != settings.allow_input_control {
+            if !settings.allow_input_control {
+                self.release.store(true, Ordering::Release);
+            }
+            let _ = self
+                .input_tx
+                .try_send(InputThreadCommand::SetAllowInput(settings.allow_input_control));
+        }
         self.policy.send_replace(settings);
     }
 
@@ -148,17 +515,47 @@ impl CaptureWorker {
         self.commands.clone()
     }
 
-    pub fn command(&self, command: CaptureCommand) {
-        if matches!(command, CaptureCommand::Release) || self.commands.try_send(command).is_err() {
+    pub fn send_input(&self, events: Vec<InputEvent>) {
+        if events.is_empty() || !self.allow_input.load(Ordering::Acquire) {
+            return;
+        }
+        if self.input_tx.try_send(InputThreadCommand::Apply(events)).is_err() {
             self.release.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn release_input(&self) {
+        if self.input_tx.try_send(InputThreadCommand::ReleaseAll).is_err() {
+            self.release.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn input_keepalive(&self) {
+        if self.allow_input.load(Ordering::Acquire) {
+            let _ = self.input_tx.try_send(InputThreadCommand::Keepalive);
+        }
+    }
+
+    pub fn command(&self, command: CaptureCommand) {
+        match command {
+            CaptureCommand::Release => self.release_input(),
+            other => {
+                if self.commands.try_send(other).is_err() {
+                    self.release_input();
+                }
+            }
         }
     }
 
     pub fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.release.store(true, Ordering::Release);
+        let _ = self.input_tx.try_send(InputThreadCommand::Shutdown);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        if let Some(input_thread) = self.input_thread.take() {
+            let _ = input_thread.join();
         }
     }
 }
@@ -474,8 +871,8 @@ fn capture(
     video: tokio::sync::watch::Sender<Option<Arc<CapturedVideo>>>,
     mut policy: tokio::sync::watch::Receiver<lumadesk_net::HostSettings>,
     mut commands: mpsc::Receiver<CaptureCommand>,
+    input_tx: std::sync::mpsc::SyncSender<InputThreadCommand>,
     stop: Arc<AtomicBool>,
-    release: Arc<AtomicBool>,
 ) -> Result<()> {
     let _awake = CaptureAwake::new();
     let mut codec = if profile.codec == "hevc" {
@@ -524,7 +921,12 @@ fn capture(
             server.report_host_mute_failure(error.to_string());
         }
     }
-    let mut injector = InputInjector::new(path.as_ref().unwrap().source.target.rect);
+    let _ = input_tx.try_send(InputThreadCommand::SetDisplayRect(
+        path.as_ref().unwrap().source.target.rect,
+    ));
+    let _ = input_tx.try_send(InputThreadCommand::SetAllowInput(
+        settings.allow_input_control,
+    ));
     let mut window = None;
     let mut keyframe = true;
     let started = Instant::now();
@@ -536,38 +938,21 @@ fn capture(
     let mut history = VecDeque::<(u32, u64)>::new();
     let mut recovery = None;
     let mut last_frame = Instant::now();
-    let mut last_input = Instant::now();
-    let mut last_pad_input = last_input;
-    let mut gamepad: Option<VirtualGamepadBridge> = None;
-    let mut gamepad_retry = last_input;
     let mut last_dxgi_cursor_active = false;
     let mut next_dxgi_probe = Instant::now() + Duration::from_secs(3);
     while !stop.load(Ordering::Acquire) {
         timer.wait_next();
         if policy.has_changed().unwrap_or(false) {
+            let prev_allow = settings.allow_input_control;
             settings = policy.borrow_and_update().clone();
+            if prev_allow != settings.allow_input_control {
+                let _ = input_tx.try_send(InputThreadCommand::SetAllowInput(
+                    settings.allow_input_control,
+                ));
+            }
         }
         if !settings.allow_remote_control {
             break;
-        }
-        let release_pending = release.swap(false, Ordering::AcqRel);
-        if release_pending
-            || !settings.allow_input_control
-            || last_input.elapsed() > Duration::from_secs(3)
-        {
-            injector.release_all();
-            if let Some(bridge) = gamepad.take() {
-                if bridge.is_rumbling() {
-                    let _ = tx.try_send(CaptureFrame::Haptics(0, 0));
-                }
-            }
-        }
-        if last_pad_input.elapsed() > Duration::from_millis(750) {
-            if let Some(bridge) = gamepad.take() {
-                if bridge.is_rumbling() {
-                    let _ = tx.try_send(CaptureFrame::Haptics(0, 0));
-                }
-            }
         }
         if profile.audio_enabled && settings.audio_enabled && audio.is_none() {
             let mut opus = LowLatencyOpusEncoder::new(128_000)?;
@@ -583,9 +968,6 @@ fn capture(
             audio.take();
         }
         while let Ok(command) = commands.try_recv() {
-            if release_pending && matches!(&command, CaptureCommand::Input(_)) {
-                continue;
-            }
             match command {
                 CaptureCommand::Keyframe => keyframe = true,
                 CaptureCommand::Recovery(request) => {
@@ -762,8 +1144,11 @@ fn capture(
                     match CapturePath::new(index, None, codec, fps, bitrate, color, hardware_cursor)
                     {
                         Ok(next) => {
-                            injector.release_all();
-                            injector.set_display_rect(next.source.target.rect);
+                            let _ = input_tx.try_send(InputThreadCommand::ReleaseAll);
+                            let _ = input_tx.try_send(InputThreadCommand::SetWindow(None));
+                            let _ = input_tx.try_send(InputThreadCommand::SetDisplayRect(
+                                next.source.target.rect,
+                            ));
                             display = index;
                             window = None;
                             path = Some(next);
@@ -797,8 +1182,11 @@ fn capture(
                         hardware_cursor,
                     ) {
                         Ok(next) => {
-                            injector.release_all();
-                            injector.set_display_rect(next.source.target.rect);
+                            let _ = input_tx.try_send(InputThreadCommand::ReleaseAll);
+                            let _ = input_tx.try_send(InputThreadCommand::SetWindow(None));
+                            let _ = input_tx.try_send(InputThreadCommand::SetDisplayRect(
+                                next.source.target.rect,
+                            ));
                             window = None;
                             path = Some(next);
                             format_changed = true;
@@ -813,26 +1201,6 @@ fn capture(
                                 bitrate,
                                 color,
                                 hardware_cursor,
-                            )?);
-                        }
-                    }
-                }
-                CaptureCommand::Window(0) => {
-                    drop(path.take());
-                    history.clear();
-                    recovery = None;
-                    match CapturePath::new(display, None, codec, fps, bitrate, color, hardware_cursor) {
-                        Ok(next) => {
-                            injector.release_all();
-                            injector.set_display_rect(next.source.target.rect);
-                            window = None;
-                            path = Some(next);
-                            format_changed = true;
-                            keyframe = true;
-                        }
-                        Err(_) => {
-                            path = Some(CapturePath::new(
-                                display, window, codec, fps, bitrate, color, hardware_cursor,
                             )?);
                         }
                     }
@@ -852,8 +1220,9 @@ fn capture(
                     ) {
                         Ok(next) => {
                             if let Some(rect) = next.source.current_window_rect(hwnd) {
-                                injector.release_all();
-                                injector.set_display_rect(rect);
+                                let _ = input_tx.try_send(InputThreadCommand::ReleaseAll);
+                                let _ = input_tx.try_send(InputThreadCommand::SetDisplayRect(rect));
+                                let _ = input_tx.try_send(InputThreadCommand::SetWindow(Some(hwnd)));
                                 window = Some(hwnd);
                                 path = Some(next);
                                 format_changed = true;
@@ -898,63 +1267,8 @@ fn capture(
                         json!({"type":"sources","displays":displays,"windows":windows}),
                     ));
                 }
-                CaptureCommand::Input(events) if settings.allow_input_control => {
-                    let window_rect = window.map(|hwnd| path.as_ref().unwrap().source.current_window_rect(hwnd));
-                    let (events, resolved_rect) = filter_input_for_window(events, window_rect);
-                    if let Some(rect) = resolved_rect {
-                        injector.set_display_rect(rect);
-                    }
-                    if events.is_empty() {
-                        continue;
-                    }
-                    let mut input_start = 0;
-                    for (index, event) in events.iter().enumerate() {
-                        if let InputEvent::GamepadState {
-                            buttons,
-                            lt,
-                            rt,
-                            lx,
-                            ly,
-                            rx,
-                            ry,
-                        } = *event
-                        {
-                            injector.apply_events(&events[input_start..index]);
-                            input_start = index + 1;
-                            if gamepad.is_none()
-                                && Instant::now() >= gamepad_retry
-                                && !event.is_release()
-                            {
-                                gamepad = VirtualGamepadBridge::connect().ok();
-                                gamepad_retry = Instant::now() + Duration::from_secs(3);
-                            }
-                            if let Some(bridge) = &mut gamepad {
-                                let _ = bridge.submit_state(XUsbReport {
-                                    buttons,
-                                    left_trigger: lt,
-                                    right_trigger: rt,
-                                    thumb_lx: lx,
-                                    thumb_ly: ly,
-                                    thumb_rx: rx,
-                                    thumb_ry: ry,
-                                });
-                                last_pad_input = Instant::now();
-                            }
-                        }
-                    }
-                    injector.apply_events(&events[input_start..]);
-                    last_input = Instant::now();
-                }
                 CaptureCommand::Release => {
-                    injector.release_all();
-                    if let Some(bridge) = gamepad.take() {
-                        if bridge.is_rumbling() {
-                            let _ = tx.try_send(CaptureFrame::Haptics(0, 0));
-                        }
-                    }
-                }
-                CaptureCommand::InputKeepalive if settings.allow_input_control => {
-                    last_input = Instant::now()
+                    let _ = input_tx.try_send(InputThreadCommand::ReleaseAll);
                 }
                 CaptureCommand::SetClipboard(text) if settings.allow_clipboard => {
                     let _ = set_clipboard_text(&text);
@@ -973,15 +1287,6 @@ fn capture(
             }
         }
 
-        if let Some(bridge) = &mut gamepad {
-            if let Some(haptics) = bridge.poll_haptics() {
-                let _ = tx.try_send(CaptureFrame::Haptics(
-                    haptics.left_motor,
-                    haptics.right_motor,
-                ));
-            }
-        }
-
         // Periodically probe DXGI Desktop Duplication recovery after Lock Screen / UAC fallback.
         if window.is_none()
             && !path.as_ref().unwrap().source.is_using_dxgi()
@@ -991,14 +1296,18 @@ fn capture(
             let prev_size = path.as_ref().unwrap().source.native_size();
             if path.as_mut().unwrap().source.try_recover_dxgi(color.hdr10) {
                 let next_rect = path.as_ref().unwrap().source.target.rect;
-                injector.set_display_rect(next_rect);
+                let _ = input_tx.try_send(InputThreadCommand::SetDisplayRect(next_rect));
                 if path.as_ref().unwrap().source.native_size() != prev_size {
                     drop(path.take());
                     history.clear();
                     recovery = None;
-                    path = Some(CapturePath::new(
+                    let next = CapturePath::new(
                         display, None, codec, fps, bitrate, color, hardware_cursor,
-                    )?);
+                    )?;
+                    let _ = input_tx.try_send(InputThreadCommand::SetDisplayRect(
+                        next.source.target.rect,
+                    ));
+                    path = Some(next);
                     format_changed = true;
                 }
                 keyframe = true;
@@ -1024,12 +1333,15 @@ fn capture(
                     Err(error) if window.is_some() => {
                         tracing::warn!("Window capture unavailable, restoring desktop capture: {error:#}");
                         window = None;
-                        injector.release_all();
+                        let _ = input_tx.try_send(InputThreadCommand::ReleaseAll);
+                        let _ = input_tx.try_send(InputThreadCommand::SetWindow(None));
                         CapturePath::new(display, None, codec, fps, bitrate, color, hardware_cursor)?
                     }
                     Err(error) => return Err(error),
                 };
-                injector.set_display_rect(next.source.target.rect);
+                let _ = input_tx.try_send(InputThreadCommand::SetDisplayRect(
+                    next.source.target.rect,
+                ));
                 path = Some(next);
                 format_changed = true;
                 keyframe = true;
@@ -1150,7 +1462,6 @@ fn capture(
             last_frame = Instant::now();
         }
     }
-    injector.release_all();
     Ok(())
 }
 
@@ -1688,5 +1999,236 @@ mod tests {
         assert_eq!(pts2, 960);
         assert_eq!(pts1.wrapping_sub(pts0), 480);
         assert_eq!(pts2.wrapping_sub(pts1), 480);
+    }
+
+    #[test]
+    fn v5_1_2_dedicated_input_thread_processes_immediately_without_capture_sleep() {
+        use std::sync::mpsc as std_mpsc;
+        use windows::Win32::Foundation::RECT;
+
+        #[derive(Clone)]
+        struct RecordedOp {
+            thread_name: Option<String>,
+            at: Instant,
+            kind: &'static str,
+            count: usize,
+        }
+
+        struct MockTarget {
+            ops_tx: std_mpsc::Sender<RecordedOp>,
+            held: bool,
+            gamepad: bool,
+            rumbling: bool,
+            haptics_sent: bool,
+            rect: RECT,
+            window_minimized: Arc<AtomicBool>,
+        }
+
+        impl InputTarget for MockTarget {
+            fn set_display_rect(&mut self, rect: RECT) {
+                self.rect = rect;
+            }
+            fn apply_events(&mut self, events: &[InputEvent]) {
+                for ev in events {
+                    match ev {
+                        InputEvent::KeyEvent { down, .. } | InputEvent::MouseButton { down, .. } => {
+                            self.held = *down;
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = self.ops_tx.send(RecordedOp {
+                    thread_name: std::thread::current().name().map(str::to_string),
+                    at: Instant::now(),
+                    kind: "apply",
+                    count: events.len(),
+                });
+            }
+            fn release_all(&mut self) {
+                self.held = false;
+                let _ = self.ops_tx.send(RecordedOp {
+                    thread_name: std::thread::current().name().map(str::to_string),
+                    at: Instant::now(),
+                    kind: "release",
+                    count: 0,
+                });
+            }
+            fn has_active_inputs(&self) -> bool {
+                self.held
+            }
+            fn submit_gamepad(&mut self, _report: XUsbReport, connect_if_missing: bool) -> bool {
+                if !self.gamepad && connect_if_missing {
+                    self.gamepad = true;
+                    self.rumbling = true;
+                    self.haptics_sent = false;
+                }
+                self.gamepad
+            }
+            fn has_gamepad(&self) -> bool {
+                self.gamepad
+            }
+            fn drop_gamepad(&mut self) -> bool {
+                self.gamepad = false;
+                std::mem::replace(&mut self.rumbling, false)
+            }
+            fn poll_haptics(&mut self) -> Option<(u8, u8)> {
+                if self.gamepad && !self.haptics_sent {
+                    self.haptics_sent = true;
+                    Some((180, 90))
+                } else {
+                    None
+                }
+            }
+            fn query_window_rect(&self, _hwnd: u64, width: u32, height: u32) -> Option<RECT> {
+                if self.window_minimized.load(Ordering::Acquire) {
+                    None
+                } else {
+                    Some(RECT {
+                        left: 100,
+                        top: 200,
+                        right: 100 + width as i32,
+                        bottom: 200 + height as i32,
+                    })
+                }
+            }
+        }
+
+        let (ops_tx, ops_rx) = std_mpsc::channel();
+        let (frame_tx, mut frame_rx) = mpsc::channel(32);
+        let stop = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let allow_input = Arc::new(AtomicBool::new(true));
+        let minimized = Arc::new(AtomicBool::new(false));
+        let initial_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let (input_tx, input_join) = spawn_input_thread(
+            MockTarget {
+                ops_tx,
+                held: false,
+                gamepad: false,
+                rumbling: false,
+                haptics_sent: false,
+                rect: initial_rect,
+                window_minimized: minimized.clone(),
+            },
+            frame_tx,
+            stop.clone(),
+            release.clone(),
+            allow_input.clone(),
+            initial_rect,
+        )
+        .unwrap();
+
+        // Simulate a slow 30fps capture thread actively sleeping in `timer.wait_next()` for 180ms.
+        let capture_sleeping = Arc::new(AtomicBool::new(true));
+        let sleep_flag = capture_sleeping.clone();
+        let capture_blocker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(180));
+            sleep_flag.store(false, Ordering::Release);
+        });
+
+        let sent_at = Instant::now();
+        input_tx
+            .try_send(InputThreadCommand::Apply(vec![InputEvent::KeyEvent {
+                vk: 0x41,
+                scancode: 0x1E,
+                down: true,
+                extended: false,
+            }]))
+            .unwrap();
+
+        let applied = ops_rx.recv_timeout(Duration::from_millis(40)).unwrap();
+        assert_eq!((applied.kind, applied.count), ("apply", 1));
+        assert_eq!(applied.thread_name.as_deref(), Some("strata-v5-input"));
+        assert!(
+            applied.at.saturating_duration_since(sent_at) < Duration::from_millis(40),
+            "input stalled behind capture loop sleep"
+        );
+        assert!(
+            capture_sleeping.load(Ordering::Acquire),
+            "expected input to execute while capture thread is still sleeping"
+        );
+
+        // Revoking allow_input_control immediately invokes release_all() on strata-v5-input.
+        allow_input.store(false, Ordering::Release);
+        input_tx
+            .try_send(InputThreadCommand::SetAllowInput(false))
+            .unwrap();
+        let released = ops_rx.recv_timeout(Duration::from_millis(40)).unwrap();
+        assert_eq!(released.kind, "release");
+        assert!(capture_sleeping.load(Ordering::Acquire));
+
+        // Minimized window filters out press/move events and passes through release events.
+        allow_input.store(true, Ordering::Release);
+        input_tx
+            .try_send(InputThreadCommand::SetAllowInput(true))
+            .unwrap();
+        input_tx
+            .try_send(InputThreadCommand::SetWindow(Some(1234)))
+            .unwrap();
+        minimized.store(true, Ordering::Release);
+        input_tx
+            .try_send(InputThreadCommand::Apply(vec![
+                InputEvent::KeyEvent {
+                    vk: 0x42,
+                    scancode: 0x30,
+                    down: true,
+                    extended: false,
+                },
+                InputEvent::KeyEvent {
+                    vk: 0x42,
+                    scancode: 0x30,
+                    down: false,
+                    extended: false,
+                },
+            ]))
+            .unwrap();
+        let rel_only = ops_rx.recv_timeout(Duration::from_millis(40)).unwrap();
+        assert_eq!((rel_only.kind, rel_only.count), ("apply", 1));
+
+        // Gamepad input triggers 16ms haptics polling and zero-rumble cleanup on ReleaseAll.
+        minimized.store(false, Ordering::Release);
+        input_tx
+            .try_send(InputThreadCommand::Apply(vec![InputEvent::GamepadState {
+                buttons: 0x1000,
+                lt: 0,
+                rt: 0,
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+            }]))
+            .unwrap();
+        let wait_haptic = Instant::now() + Duration::from_millis(120);
+        let mut got_haptics = false;
+        while Instant::now() < wait_haptic {
+            if let Ok(CaptureFrame::Haptics(180, 90)) = frame_rx.try_recv() {
+                got_haptics = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        assert!(got_haptics, "expected haptics event from 16ms input thread poll");
+        input_tx.try_send(InputThreadCommand::ReleaseAll).unwrap();
+        let _ = ops_rx.recv_timeout(Duration::from_millis(40)).unwrap();
+        let mut got_stop_haptics = false;
+        let wait_stop = Instant::now() + Duration::from_millis(80);
+        while Instant::now() < wait_stop {
+            if let Ok(CaptureFrame::Haptics(0, 0)) = frame_rx.try_recv() {
+                got_stop_haptics = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(got_stop_haptics, "expected Haptics(0, 0) on ReleaseAll");
+
+        stop.store(true, Ordering::Release);
+        let _ = input_tx.try_send(InputThreadCommand::Shutdown);
+        let _ = input_join.join();
+        let _ = capture_blocker.join();
     }
 }

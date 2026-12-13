@@ -2102,7 +2102,10 @@ fn run_app(headless: bool) -> Result<()> {
                         &overlay_timer_active,
                     );
                 }
-                AppEvent::TogglePlayerFullscreen => {
+                AppEvent::TogglePlayerFullscreen
+                | AppEvent::PlayerNotify(
+                    strata_win_player::session::PlayerUiNotification::ToggleFullscreen,
+                ) => {
                     if let Some((ref session, Some(ref mut owner))) = active_player {
                         let next_fs = !embed_state.fullscreen;
                         let actual_fs = owner.set_fullscreen(next_fs);
@@ -2153,6 +2156,7 @@ fn run_app(headless: bool) -> Result<()> {
                                 "window.pollState && window.pollState();",
                             );
                         }
+                        PlayerUiNotification::ToggleFullscreen => {}
                         PlayerUiNotification::RevealBar => {
                             if active_player.is_some() && !embed_state.headless_mode {
                                 embed_state.touch_bar(std::time::Instant::now());

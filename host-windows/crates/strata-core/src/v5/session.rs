@@ -1561,7 +1561,8 @@ impl Session {
 
     fn recovery_timing(&self) -> (Duration, Duration, Duration) {
         let rtt = self.metrics.rtt.unwrap_or(NACK_DELAY * 2).max(Duration::from_millis(8));
-        (NACK_DELAY.min(rtt / 2), rtt, rtt.saturating_mul(2))
+        let expire = (rtt.saturating_mul(5) / 4).max(Duration::from_millis(40));
+        (NACK_DELAY.min(rtt / 2), rtt, expire)
     }
 
     fn poll_recovery(&mut self, now: Instant) -> Result<()> {
@@ -2047,5 +2048,19 @@ mod tests {
             drain_rfis(&mut client, &mut host, t0 + Duration::from_millis(400)),
             vec![RfiRequest { last_good_frame_id: Some(5) }]
         );
+    }
+
+    #[test]
+    fn recovery_timing_tightens_5g_rfi_expire_while_preserving_20ms_floor() {
+        let (_host, mut client) = make_pair();
+        client.record_rtt(Duration::from_millis(20));
+        let (first, retry, expire) = client.recovery_timing();
+        assert_eq!((first, retry, expire), (NACK_DELAY, Duration::from_millis(20), Duration::from_millis(40)));
+
+        client.record_rtt(Duration::from_millis(60));
+        assert_eq!(client.recovery_timing().2, Duration::from_millis(75));
+
+        client.record_rtt(Duration::from_millis(80));
+        assert_eq!(client.recovery_timing().2, Duration::from_millis(100));
     }
 }

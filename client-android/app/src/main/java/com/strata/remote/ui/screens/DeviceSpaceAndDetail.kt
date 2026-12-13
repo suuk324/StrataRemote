@@ -2,6 +2,8 @@ package com.strata.remote.ui.screens
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.graphics.BitmapFactory
+import android.util.Base64
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -27,10 +29,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.LaptopMac
@@ -79,6 +84,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.strata.remote.HostAppItem
+import com.strata.remote.MacAddressValidator
 import com.strata.remote.MergedDeviceView
 import com.strata.remote.PersistedSettings
 import com.strata.remote.PinPromptRequest
@@ -95,6 +102,8 @@ import com.strata.remote.ui.theme.LocalStrataPalette
 @Composable
 fun DeviceCardItem(
     device: MergedDeviceView,
+    displayNameOverride: String? = null,
+    customMacOverride: String? = null,
     onConnect: () -> Unit,
     onViewOnly: () -> Unit,
     onOpenTools: () -> Unit,
@@ -106,7 +115,14 @@ fun DeviceCardItem(
     val isOnline = device.canConnect
     val canRemoteControl = device.canRemoteControl
     val isControllerOnly = !device.allowDirect
-    val wolEligible = !isOnline && device.allowDirect && device.isDesktopHost && device.wolCapable && device.macAddr.isNotBlank()
+    val resolvedName = displayNameOverride?.trim().orEmpty().ifBlank { device.hostName.ifBlank { device.deviceId } }
+    val effectiveMac = device.macAddr.ifBlank { customMacOverride.orEmpty() }
+    val wolEligible = !isOnline &&
+        device.allowDirect &&
+        device.isDesktopHost &&
+        (device.wolCapable || effectiveMac.isNotBlank()) &&
+        effectiveMac.isNotBlank() &&
+        device.lanIps.isNotEmpty()
 
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -187,7 +203,7 @@ fun DeviceCardItem(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = device.hostName.ifBlank { device.deviceId },
+                    text = resolvedName,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = p.textPrimary,
@@ -382,18 +398,35 @@ fun DeviceCardItem(
 @Composable
 fun DeviceDetailScreen(
     device: MergedDeviceView,
+    displayName: String = device.hostName.ifBlank { device.deviceId },
+    customMac: String = "",
+    quickApps: List<HostAppItem> = emptyList(),
     onBack: () -> Unit,
     onEnterDesktop: () -> Unit,
     onViewOnly: () -> Unit,
     onOpenTools: () -> Unit,
     onWol: () -> Unit,
+    onSaveAlias: ((String) -> Unit)? = null,
+    onSaveCustomMac: ((String) -> Boolean)? = null,
+    onLaunchQuickApp: ((HostAppItem) -> Unit)? = null,
     onKickFromGroup: (() -> Unit)?,
 ) {
     val p = LocalStrataPalette.current
     val isOnline = device.canConnect
     val canRemoteControl = device.canRemoteControl
-    val wolEligible = !isOnline && device.allowDirect && device.isDesktopHost && device.wolCapable && device.macAddr.isNotBlank()
+    val effectiveMac = device.macAddr.ifBlank { customMac }
+    val wolEligible = !isOnline &&
+        device.allowDirect &&
+        device.isDesktopHost &&
+        (device.wolCapable || effectiveMac.isNotBlank()) &&
+        effectiveMac.isNotBlank() &&
+        device.lanIps.isNotEmpty()
     var confirmKick by remember { mutableStateOf(false) }
+    var showEditAliasDialog by remember { mutableStateOf(false) }
+    var aliasDraft by remember(displayName) { mutableStateOf(displayName) }
+    var showEditMacDialog by remember { mutableStateOf(false) }
+    var macDraft by remember(effectiveMac) { mutableStateOf(effectiveMac) }
+    var macError by remember { mutableStateOf<String?>(null) }
 
     BackHandler(onBack = onBack)
 
@@ -413,15 +446,35 @@ fun DeviceDetailScreen(
             IconButton(onClick = onBack) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = p.textPrimary)
             }
-            Text(
-                text = device.hostName.ifBlank { device.deviceId },
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-                color = p.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = displayName,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = p.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (device.hostName.isNotBlank() && displayName != device.hostName) {
+                    Text(
+                        text = "主机名：${device.hostName}",
+                        fontSize = 11.sp,
+                        color = p.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (onSaveAlias != null) {
+                IconButton(
+                    onClick = {
+                        aliasDraft = displayName
+                        showEditAliasDialog = true
+                    },
+                ) {
+                    Icon(Icons.Rounded.Edit, contentDescription = "修改备注名称", tint = p.brand)
+                }
+            }
         }
 
         Column(
@@ -566,6 +619,103 @@ fun DeviceDetailScreen(
                     Spacer(Modifier.width(6.dp))
                     Text("发送局域网远程开机 (WOL)")
                 }
+            } else if (!isOnline && device.isDesktopHost && onSaveCustomMac != null) {
+                OutlinedButton(
+                    onClick = {
+                        macDraft = effectiveMac
+                        macError = null
+                        showEditMacDialog = true
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(Icons.Rounded.Edit, contentDescription = null, tint = p.brand, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("录入网卡 MAC 地址以启用 WOL 开机")
+                }
+            }
+
+            // 4-Column Quick Launch Apps Grid (Real 64x64 Windows PNG Icons!)
+            if (device.isDesktopHost) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Rounded.Apps, contentDescription = null, tint = p.brand, modifier = Modifier.size(17.dp))
+                            Text("快速启动应用", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = p.textPrimary)
+                        }
+                        if (quickApps.isNotEmpty()) {
+                            Text("${quickApps.size} 个应用", fontSize = 11.5.sp, color = p.textSecondary)
+                        }
+                    }
+
+                    if (quickApps.isEmpty()) {
+                        StrataCard(cornerRadius = 16.dp) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = p.brand, modifier = Modifier.size(18.dp))
+                                Text(
+                                    "进入桌面一次后，将自动同步电脑桌面与开始菜单常用应用及真实图标，下次一键直达。",
+                                    fontSize = 12.sp,
+                                    color = p.textSecondary,
+                                    lineHeight = 17.sp,
+                                )
+                            }
+                        }
+                    } else {
+                        StrataCard(cornerRadius = 18.dp) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                quickApps.take(16).chunked(4).forEach { rowApps ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        rowApps.forEach { app ->
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .clickable(enabled = canRemoteControl && onLaunchQuickApp != null) {
+                                                        onLaunchQuickApp?.invoke(app)
+                                                    }
+                                                    .padding(vertical = 4.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                QuickAppIconThumb(app = app)
+                                                Text(
+                                                    text = app.name,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = p.textPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    textAlign = TextAlign.Center,
+                                                )
+                                            }
+                                        }
+                                        repeat(4 - rowApps.size) {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Hardware & Network Metadata Card
@@ -581,7 +731,25 @@ fun DeviceDetailScreen(
                     if (device.resolution.isNotBlank()) DetailMetaLine("屏幕分辨率", device.resolution)
                     if (device.lanIps.isNotEmpty()) DetailMetaLine("局域网地址", device.lanIps.joinToString(", "))
                     if (device.ipv6Addrs.isNotEmpty()) DetailMetaLine("IPv6 地址", device.ipv6Addrs.first())
-                    if (device.macAddr.isNotBlank()) DetailMetaLine("网卡 MAC", device.macAddr)
+                    if (effectiveMac.isNotBlank()) DetailMetaLine("网卡 MAC", effectiveMac)
+                    if (device.isDesktopHost && onSaveCustomMac != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    macDraft = effectiveMac
+                                    macError = null
+                                    showEditMacDialog = true
+                                }
+                                .padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("手动管理 WOL 网卡 MAC", fontSize = 12.sp, color = p.brand, fontWeight = FontWeight.Medium)
+                            Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.brand, modifier = Modifier.size(16.dp))
+                        }
+                    }
                     DetailMetaLine("发现通道", device.source.wire)
                 }
             }
@@ -604,11 +772,91 @@ fun DeviceDetailScreen(
         }
     }
 
+    if (showEditAliasDialog && onSaveAlias != null) {
+        AlertDialog(
+            onDismissRequest = { showEditAliasDialog = false },
+            containerColor = p.card,
+            title = { Text("修改设备备注名称", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("留空保存将恢复默认主机名（${device.hostName}）。", fontSize = 12.sp, color = p.textSecondary)
+                    OutlinedTextField(
+                        value = aliasDraft,
+                        onValueChange = { aliasDraft = it },
+                        singleLine = true,
+                        label = { Text("备注名称") },
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSaveAlias(aliasDraft)
+                        showEditAliasDialog = false
+                    },
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(
+                        onClick = {
+                            onSaveAlias("")
+                            showEditAliasDialog = false
+                        },
+                    ) { Text("恢复默认") }
+                    TextButton(onClick = { showEditAliasDialog = false }) { Text("取消") }
+                }
+            },
+        )
+    }
+
+    if (showEditMacDialog && onSaveCustomMac != null) {
+        AlertDialog(
+            onDismissRequest = { showEditMacDialog = false },
+            containerColor = p.card,
+            title = { Text("设置远程开机 MAC 地址", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("用于局域网 WOL 幻数唤醒包，格式如 AA:BB:CC:DD:EE:FF。", fontSize = 12.sp, color = p.textSecondary)
+                    OutlinedTextField(
+                        value = macDraft,
+                        onValueChange = {
+                            macDraft = it
+                            macError = null
+                        },
+                        singleLine = true,
+                        label = { Text("网卡 MAC 地址") },
+                        placeholder = { Text("AA:BB:CC:DD:EE:FF") },
+                        isError = macError != null,
+                    )
+                    macError?.let { err ->
+                        Text(err, color = p.danger, fontSize = 11.5.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleaned = macDraft.trim()
+                        if (cleaned.isNotEmpty() && MacAddressValidator.normalizeOrNull(cleaned) == null) {
+                            macError = "MAC 格式无效，请输入 12 位十六进制字符"
+                        } else if (onSaveCustomMac(cleaned)) {
+                            showEditMacDialog = false
+                        }
+                    },
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditMacDialog = false }) { Text("取消") }
+            },
+        )
+    }
+
     if (confirmKick && onKickFromGroup != null) {
         AlertDialog(
             onDismissRequest = { confirmKick = false },
             containerColor = p.card,
-            title = { Text("踢出 ${device.hostName}？", fontWeight = FontWeight.Bold) },
+            title = { Text("踢出 $displayName？", fontWeight = FontWeight.Bold) },
             text = {
                 Text(
                     "确认从当前设备空间移除并撤销该设备认证卡片？此操作会通知空间内成员注销信任。",
@@ -629,6 +877,46 @@ fun DeviceDetailScreen(
                 TextButton(onClick = { confirmKick = false }) { Text("取消") }
             },
         )
+    }
+}
+
+@Composable
+private fun QuickAppIconThumb(app: HostAppItem) {
+    val p = LocalStrataPalette.current
+    val bmp = remember(app.iconPngB64) {
+        val raw = app.iconPngB64?.takeIf { it.isNotBlank() } ?: return@remember null
+        runCatching {
+            val bytes = Base64.decode(raw, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        }.getOrNull()
+    }
+    if (bmp != null) {
+        Image(
+            bitmap = bmp,
+            contentDescription = app.name,
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RoundedCornerShape(12.dp)),
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(
+                    Brush.linearGradient(
+                        colors = listOf(p.brand.copy(alpha = 0.85f), Color(0xFF4F46E5)),
+                    ),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = app.name.take(1).uppercase(),
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
     }
 }
 

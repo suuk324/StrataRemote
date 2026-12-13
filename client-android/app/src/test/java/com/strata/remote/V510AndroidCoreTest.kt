@@ -119,7 +119,7 @@ class V510AndroidCoreTest {
         )
         assertEquals(0, binaryPackets.size)
 
-        // Single-finger drag (> 10px) commits LEFT button down cleanly from original down position.
+        // Single-finger drag (> 10px) commits LEFT button down strictly via UDP (never reliableBatches).
         assertTrue(
             controller.handleDirectTouchStep(
                 actionMasked = MotionEvent.ACTION_MOVE,
@@ -128,8 +128,9 @@ class V510AndroidCoreTest {
                 eventTimeMs = 1012L,
             ),
         )
+        assertEquals(0, reliableBatches.size)
         assertTrue(
-            reliableBatches.last().any {
+            decodeBinaryInputBatch(binaryPackets.last()).any {
                 it is BinaryInputItem.MouseButton && it.button == MouseBtn.LEFT && it.down
             },
         )
@@ -231,14 +232,19 @@ class V510AndroidCoreTest {
         assertTrue(controller.handleHardwareKeyStep(KeyEvent.KEYCODE_META_LEFT, isDown = true))
         assertEquals(0, binaryPackets.size)
 
-        // Cmd + . sends Esc directly instead of Win.
+        // Cmd + . sends Esc directly instead of Win (down over fast UDP, up also backed up reliably).
         assertTrue(controller.handleHardwareKeyStep(KeyEvent.KEYCODE_PERIOD, isDown = true))
         assertTrue(
-            reliableBatches.last().any {
+            decodeBinaryInputBatch(binaryPackets.last()).any {
                 it is BinaryInputItem.Key && it.vk == 0x1B && it.down
             },
         )
         assertTrue(controller.handleHardwareKeyStep(KeyEvent.KEYCODE_PERIOD, isDown = false))
+        assertTrue(
+            reliableBatches.flatten().any {
+                it is BinaryInputItem.Key && it.vk == 0x1B && !it.down
+            },
+        )
         assertTrue(controller.handleHardwareKeyStep(KeyEvent.KEYCODE_META_LEFT, isDown = false))
 
         // Cmd + C promotes deferred Left Win + C chord.

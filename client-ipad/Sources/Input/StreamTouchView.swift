@@ -97,6 +97,7 @@ struct StreamSurfaceView: UIViewRepresentable {
     var naturalScrolling: Bool = true
     var smoothPacing: Bool = false
     var keyboardInsetHeight: CGFloat = 0
+    var manualKeyboardOffsetPt: CGFloat = 0
     var onThreeFingerSwipeUp: (() -> Void)? = nil
     var onThreeFingerSwipeDown: (() -> Void)? = nil
 
@@ -131,6 +132,7 @@ struct StreamSurfaceView: UIViewRepresentable {
             naturalScrolling: naturalScrolling,
             smoothPacing: smoothPacing,
             keyboardInsetHeight: keyboardInsetHeight,
+            manualKeyboardOffsetPt: manualKeyboardOffsetPt,
             onThreeFingerSwipeUp: onThreeFingerSwipeUp,
             onThreeFingerSwipeDown: onThreeFingerSwipeDown
         )
@@ -177,6 +179,16 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
     private var pointerSensitivity: CGFloat = 1.65
     private var naturalScrolling: Bool = true
     private var keyboardInsetHeight: CGFloat = 0
+    private var manualKeyboardOffsetPt: CGFloat = 0
+    private var lastTouchAnchorNormY: CGFloat?
+    private var lastCursorMoveTime: CFTimeInterval = 0
+
+    // 120Hz relative mouse coalescing (at >=4ms cadence to avoid redundant UDP bursts on 5G)
+    private var pendingRelDx: Int32 = 0
+    private var pendingRelDy: Int32 = 0
+    private var lastRelFlushTime: CFTimeInterval = 0
+    private var relFlushWork: DispatchWorkItem?
+    private static let relFlushMinInterval: CFTimeInterval = 0.004
 
     var currentZoomScale: Float { renderer?.zoomScale ?? 1.0 }
 
@@ -291,7 +303,11 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
         }
         session.onCursorPos = { [weak self] shapeId, xNorm, yNorm in
             self?.renderer?.updateCursorPosition(shapeId: shapeId, xNorm: xNorm, yNorm: yNorm)
-            DispatchQueue.main.async { [weak self] in self?.updateKeyboardAvoidanceShift() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.lastCursorMoveTime = CACurrentMediaTime()
+                self.updateKeyboardAvoidanceShift()
+            }
         }
         session.onStreamNativeSize = { [weak self] size in
             self?.renderer?.updateNativeDesktopSize(size)
@@ -357,6 +373,9 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
         }
         if position == nil && indirectButtons.isEmpty { return }
 
+        if phase == .began, let (_, y) = position {
+            recordDesktopTouchAnchor(normY: y)
+        }
         var batch: [InputEvent] = []
         if let (x, y) = position { batch.append(.mouseMoveAbs(xNorm: x, yNorm: y)) }
         batch += indirectButtons.subtracting(next).sorted().map { .mouseButton(button: $0, down: false) }
@@ -389,6 +408,7 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
         naturalScrolling: Bool,
         smoothPacing: Bool,
         keyboardInsetHeight: CGFloat,
+        manualKeyboardOffsetPt: CGFloat,
         onThreeFingerSwipeUp: (() -> Void)?,
         onThreeFingerSwipeDown: (() -> Void)?
     ) {
@@ -412,8 +432,10 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
         renderer?.cursorScale = cursorScale
         renderer?.smoothPacing = smoothPacing
 
-        if abs(self.keyboardInsetHeight - keyboardInsetHeight) > 0.5 {
+        if abs(self.keyboardInsetHeight - keyboardInsetHeight) > 0.5
+            || abs(self.manualKeyboardOffsetPt - manualKeyboardOffsetPt) > 0.5 {
             self.keyboardInsetHeight = keyboardInsetHeight
+            self.manualKeyboardOffsetPt = manualKeyboardOffsetPt
             updateKeyboardAvoidanceShift()
         }
 
@@ -434,20 +456,76 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
     private func updateKeyboardAvoidanceShift() {
         guard let renderer = renderer, bounds.height > 1 else { return }
         guard keyboardInsetHeight > 1 else {
-            if renderer.keyboardShiftNdcY != 0 { renderer.keyboardShiftNdcY = 0 }
+            renderer.setKeyboardShiftTarget(0)
             return
         }
-        let rect = renderer.renderedRectNormalized
-        let cursorY = CGFloat(renderer.currentCursorNormalizedY)
-        let unshiftedCursorY = (rect.minY + CGFloat(renderer.renderedKeyboardShiftNdcY) * 0.5
-                              + rect.height * cursorY) * bounds.height
-        let visibleBottom = max(0, bounds.height - keyboardInsetHeight)
-        let shift = unshiftedCursorY >= visibleBottom
-            ? Float(min(2, (unshiftedCursorY - visibleBottom + 16) * 2 / bounds.height))
-            : 0
-        if abs(renderer.keyboardShiftNdcY - shift) > 0.002 {
-            renderer.keyboardShiftNdcY = shift
+        let now = CACurrentMediaTime()
+        let isTouchMode = (controlMode == .directTouch || controlMode == .tabletTouch)
+        let cursorMovedRecently = lastCursorMoveTime > 0 && (now - lastCursorMoveTime) <= 10.0
+        let anchorNormY = KeyboardAvoidanceMath.selectAnchorNormY(
+            isTouchMode: isTouchMode,
+            lastTouchAnchorNormY: lastTouchAnchorNormY,
+            cursorNormY: CGFloat(renderer.currentCursorNormalizedY),
+            cursorMovedRecently: cursorMovedRecently
+        )
+        let shift = KeyboardAvoidanceMath.computeShiftNdcY(
+            viewHeight: bounds.height,
+            renderedRectNormalized: renderer.renderedRectNormalized,
+            renderedKeyboardShiftNdcY: renderer.renderedKeyboardShiftNdcY,
+            anchorNormY: anchorNormY,
+            obstructionHeight: keyboardInsetHeight,
+            manualOffsetPt: manualKeyboardOffsetPt
+        )
+        renderer.setKeyboardShiftTarget(shift)
+    }
+
+    private func recordDesktopTouchAnchor(normY: UInt16) {
+        lastTouchAnchorNormY = CGFloat(normY) / 65535.0
+        if keyboardInsetHeight > 1 {
+            updateKeyboardAvoidanceShift()
         }
+    }
+
+    private func enqueueRelativeMouseDelta(dx: Int16, dy: Int16, now: CFTimeInterval) {
+        guard dx != 0 || dy != 0 else { return }
+        pendingRelDx += Int32(dx)
+        pendingRelDy += Int32(dy)
+
+        if lastRelFlushTime == 0 || (now - lastRelFlushTime) >= Self.relFlushMinInterval {
+            flushPendingRelativeMouse(now: now)
+            return
+        }
+
+        if relFlushWork == nil {
+            let remainingMs = max(1, Int(((Self.relFlushMinInterval - (now - lastRelFlushTime)) * 1000.0).rounded(.up)))
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.relFlushWork = nil
+                self.flushPendingRelativeMouse(now: CACurrentMediaTime())
+            }
+            relFlushWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(remainingMs), execute: work)
+        }
+    }
+
+    private func flushPendingRelativeMouse(now: CFTimeInterval = CACurrentMediaTime()) {
+        relFlushWork?.cancel()
+        relFlushWork = nil
+        guard pendingRelDx != 0 || pendingRelDy != 0 else { return }
+        let dx = Int16(clamping: pendingRelDx)
+        let dy = Int16(clamping: pendingRelDy)
+        pendingRelDx = 0
+        pendingRelDy = 0
+        lastRelFlushTime = now
+        session?.sendInput([.mouseMoveRel(dx: dx, dy: dy)])
+    }
+
+    private func clearPendingRelativeMouse() {
+        relFlushWork?.cancel()
+        relFlushWork = nil
+        pendingRelDx = 0
+        pendingRelDy = 0
+        lastRelFlushTime = 0
     }
 
     func setZoomFromSwiftUI(_ z: Float) {
@@ -467,10 +545,15 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
     func mapPointToDesktop(_ point: CGPoint, clampForDrag: Bool = false) -> (UInt16, UInt16)? {
         guard let renderer = renderer else { return nil }
         let rect = renderer.renderedRectNormalized
-        guard bounds.width > 0, bounds.height > 0 else { return nil }
-        let normalized = CGPoint(x: point.x / bounds.width, y: point.y / bounds.height)
-        guard clampForDrag || rect.contains(normalized) else { return nil }
-        return DesktopCoordinateMapper.mapViewPoint(
+        if clampForDrag {
+            guard bounds.width > 0, bounds.height > 0, rect.width > 0, rect.height > 0 else { return nil }
+            return DesktopCoordinateMapper.mapViewPoint(
+                point,
+                in: bounds.size,
+                renderedRectNormalized: rect
+            )
+        }
+        return DesktopCoordinateMapper.mapStrictViewPoint(
             point,
             in: bounds.size,
             renderedRectNormalized: rect
@@ -478,6 +561,7 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
     }
 
     func teardown() {
+        clearPendingRelativeMouse()
         longPressTimer?.cancel()
         longPressTimer = nil
         mtkView.isPaused = true
@@ -492,6 +576,7 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
 
     /// Reliably releases active inputs over ARQ. Palm rejection can keep the pen active.
     func releaseAllActiveInputs(includePencil: Bool = true) {
+        clearPendingRelativeMouse()
         longPressTimer?.cancel()
         longPressTimer = nil
 
@@ -663,6 +748,9 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
 
     private func handlePencilTouches(_ touches: Set<UITouch>, event: UIEvent?, phase: UInt8) {
         guard !viewOnly else { return }
+        if phase == .began, let (_, y) = position {
+            recordDesktopTouchAnchor(normY: y)
+        }
         var batch: [InputEvent] = []
         for touch in touches {
             let key = ObjectIdentifier(touch)
@@ -720,6 +808,9 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
     // MARK: - Native 10-Finger Multi-Touch Handler (`平板触控模式`)
 
     private func handleNativeMultiTouch(_ touches: Set<UITouch>, phase: UInt8) {
+        if phase == .began, let (_, y) = position {
+            recordDesktopTouchAnchor(normY: y)
+        }
         var batch: [InputEvent] = []
         var updated = Set<UInt32>()
         for touch in touches {
@@ -737,6 +828,9 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
             }
 
             let (x, y) = position ?? nativeTouchLastNorm[id] ?? (0, 0)
+            if phase == 0, let (_, posY) = position {
+                recordDesktopTouchAnchor(normY: posY)
+            }
             if phase == 2 || phase == 3 {
                 nativeTouchIdMap.removeValue(forKey: key)
                 nativeTouchLastNorm.removeValue(forKey: id)
@@ -789,6 +883,9 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
             }
 
         case .directTouch:
+            if let (_, yNorm) = mapPointToDesktop(pt) {
+                recordDesktopTouchAnchor(normY: yNorm)
+            }
             singlePhase = .pendingTap
             guard !virtualDragLocked else { return }
             // 420ms stationary long-press -> Windows Right Click with crisp haptic feedback
@@ -839,19 +936,16 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
         switch controlMode {
         case .gameMouse:
             let (rx, ry) = pointerAccel.stepLinear(dx: dx, dy: dy, sensitivity: pointerSensitivity)
-            if rx != 0 || ry != 0 {
-                session?.sendInput([.mouseMoveRel(dx: rx, dy: ry)])
-            }
+            enqueueRelativeMouseDelta(dx: rx, dy: ry, now: now)
 
         case .trackpad:
             if singlePhase == .pendingTap && distFromStart > 5.0 {
                 singlePhase = .trackpadMoving
             }
+            lastCursorMoveTime = now
             let dt = max(now - lastMoveTime, 1.0 / 240.0)
             let (rx, ry) = pointerAccel.step(dx: dx, dy: dy, dt: dt, sensitivity: pointerSensitivity)
-            if rx != 0 || ry != 0 {
-                session?.sendInput([.mouseMoveRel(dx: rx, dy: ry)])
-            }
+            enqueueRelativeMouseDelta(dx: rx, dy: ry, now: now)
 
         case .directTouch:
             if virtualDragLocked {
@@ -896,12 +990,17 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
             break
 
         case .trackpad:
+            flushPendingRelativeMouse(now: now)
             if leftButtonHeldByTouch {
                 leftButtonHeldByTouch = false
                 session?.sendInput([.mouseButton(button: 1, down: false)])
             } else if singlePhase == .pendingTap && (now - fingerStartTime) < 0.30 {
                 lastTrackpadTapUpTime = now
                 lastTrackpadTapUpPoint = pt
+                if let renderer = renderer {
+                    lastTouchAnchorNormY = CGFloat(renderer.currentCursorNormalizedY)
+                    if keyboardInsetHeight > 1 { updateKeyboardAvoidanceShift() }
+                }
                 if !virtualDragLocked {
                     session?.sendInput([
                         .mouseButton(button: 1, down: true),
@@ -937,6 +1036,7 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
                     in: bounds.size,
                     renderedRectNormalized: renderer.renderedRectNormalized
                 )
+                recordDesktopTouchAnchor(normY: ny)
                 session?.sendInput([
                     .mouseMoveAbs(xNorm: nx, yNorm: ny),
                     .mouseButton(button: 1, down: true),
@@ -950,6 +1050,7 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
     }
 
     private func cancelSingleFingerToMulti() {
+        flushPendingRelativeMouse()
         longPressTimer?.cancel()
         longPressTimer = nil
         if leftButtonHeldByTouch {
@@ -1040,14 +1141,25 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
     private func endTwoFingerIfTap(now: CFTimeInterval) {
         guard !viewOnly, !twoFingerMovedExceedTap, twoFingerIntent == .undecided,
               (now - twoFingerStartTime) <= 0.28 else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        if controlMode == .directTouch, let (nx, ny) = mapPointToDesktop(twoFingerLastCentroid) {
+        if controlMode == .directTouch {
+            guard let renderer = renderer,
+                  let (nx, ny) = DesktopCoordinateMapper.resolveDirectTouchTwoFingerTap(
+                      centroid: twoFingerLastCentroid,
+                      in: bounds.size,
+                      renderedRectNormalized: renderer.renderedRectNormalized
+                  ) else {
+                return
+            }
+            recordDesktopTouchAnchor(normY: ny)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             session?.sendInput([
                 .mouseMoveAbs(xNorm: nx, yNorm: ny),
                 .mouseButton(button: 2, down: true),
                 .mouseButton(button: 2, down: false)
             ])
         } else {
+            flushPendingRelativeMouse(now: now)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             session?.sendInput([
                 .mouseButton(button: 2, down: true),
                 .mouseButton(button: 2, down: false)

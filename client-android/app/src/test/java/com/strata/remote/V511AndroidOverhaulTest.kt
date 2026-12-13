@@ -238,9 +238,10 @@ class V511AndroidOverhaulTest {
 
     @Test
     fun tabletMultiTouchEmitsAtomicFramesWithAllActiveContacts() {
+        val binaryPackets = mutableListOf<ByteArray>()
         val reliableBatches = mutableListOf<List<BinaryInputItem>>()
         val controller = TouchAndPeripheralController(
-            sendBinaryInput = {},
+            sendBinaryInput = { binaryPackets += it },
             onToggleKeyboard = {},
             onToggleControlCenter = {},
             onTransformChanged = { _, _, _ -> },
@@ -254,7 +255,7 @@ class V511AndroidOverhaulTest {
             videoHeight = 1000
         }
 
-        // 1st finger down -> [DOWN(1)]
+        // 1st finger down -> [DOWN(1)] over UDP, zero reliable packets for DOWN
         assertTrue(
             controller.handleMultiTouchTabletStep(
                 MotionEvent.ACTION_DOWN,
@@ -262,11 +263,12 @@ class V511AndroidOverhaulTest {
                 listOf(TouchPointerPoint(0, 100f, 100f)),
             ),
         )
-        val b1 = reliableBatches.last().filterIsInstance<BinaryInputItem.TouchContact>()
+        assertTrue(reliableBatches.isEmpty())
+        val b1 = decodeBinaryInputBatch(binaryPackets.last()).filterIsInstance<BinaryInputItem.TouchContact>()
         assertEquals(1, b1.size)
         assertEquals(TouchPhase.DOWN, b1[0].phase)
 
-        // 2nd finger down -> ATOMIC batch [MOVE(1), DOWN(2)]
+        // 2nd finger down -> ATOMIC batch [MOVE(1), DOWN(2)] over UDP, still zero reliable packets
         assertTrue(
             controller.handleMultiTouchTabletStep(
                 MotionEvent.ACTION_POINTER_DOWN,
@@ -274,12 +276,13 @@ class V511AndroidOverhaulTest {
                 listOf(TouchPointerPoint(0, 100f, 100f), TouchPointerPoint(1, 500f, 500f)),
             ),
         )
-        val b2 = reliableBatches.last().filterIsInstance<BinaryInputItem.TouchContact>()
+        assertTrue(reliableBatches.isEmpty())
+        val b2 = decodeBinaryInputBatch(binaryPackets.last()).filterIsInstance<BinaryInputItem.TouchContact>()
         assertEquals(2, b2.size)
         assertEquals(TouchPhase.MOVE, b2[0].phase)
         assertEquals(TouchPhase.DOWN, b2[1].phase)
 
-        // 1st finger lifts while 2nd remains -> ATOMIC batch [UP(1), MOVE(2)]
+        // 1st finger lifts while 2nd remains -> UDP has [UP(1), MOVE(2)], reliable stream gets ONLY UP(1)
         assertTrue(
             controller.handleMultiTouchTabletStep(
                 MotionEvent.ACTION_POINTER_UP,
@@ -287,10 +290,14 @@ class V511AndroidOverhaulTest {
                 listOf(TouchPointerPoint(0, 100f, 100f), TouchPointerPoint(1, 500f, 500f)),
             ),
         )
+        val udpB3 = decodeBinaryInputBatch(binaryPackets.last()).filterIsInstance<BinaryInputItem.TouchContact>()
+        assertEquals(2, udpB3.size)
+        assertEquals(TouchPhase.UP, udpB3[0].phase)
+        assertEquals(TouchPhase.MOVE, udpB3[1].phase)
+
         val b3 = reliableBatches.last().filterIsInstance<BinaryInputItem.TouchContact>()
-        assertEquals(2, b3.size)
+        assertEquals(1, b3.size)
         assertEquals(TouchPhase.UP, b3[0].phase)
-        assertEquals(TouchPhase.MOVE, b3[1].phase)
     }
 
     @Test

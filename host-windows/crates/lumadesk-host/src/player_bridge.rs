@@ -15,7 +15,7 @@ use strata_core::v5::signal::{StreamMode, StreamProfile};
 use strata_win_player::session::{ConnectTarget, PlayerSessionHandle, TurnConfig, TurnNodeSpec};
 use strata_win_player::window::resolve_webview_hwnd_from_parent;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn, HRGN};
+use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED,
@@ -281,6 +281,12 @@ pub fn handle_player_api(
             }
             json_resp(200, json!({"ok": true}))
         }
+        ("POST", "/api/player/capture-system-keys") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or_default();
+            let enabled = v.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false);
+            session.set_windowed_capture_system_keys(enabled);
+            json_resp(200, json!({"ok": true}))
+        }
         ("POST", "/api/player/hud") => {
             let v: Value = serde_json::from_slice(body).unwrap_or_default();
             let enabled = v.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false);
@@ -372,8 +378,8 @@ pub fn apply_overlay_bounds(
                 let _ = SetWindowRgn(overlay_hwnd, HRGN::default(), true);
             } else {
                 let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 28, 28);
-                if SetWindowRgn(overlay_hwnd, rgn, true) == 0 {
-                    // System owns HRGN only on success.
+                if !rgn.is_invalid() && SetWindowRgn(overlay_hwnd, rgn, true) == 0 {
+                    let _ = DeleteObject(rgn);
                 }
             }
             let _ = SetWindowPos(

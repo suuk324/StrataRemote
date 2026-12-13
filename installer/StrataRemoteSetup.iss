@@ -1,9 +1,9 @@
-; Strata Remote (Strata 远程) v5.1.1 Windows Installer Script (Inno Setup 6)
+; Strata Remote (Strata 远程) v5.1.2 Windows Installer Script (Inno Setup 6)
 ; Bundles lumadesk-host.exe + lumadesk-svc.exe, configures Single-UDP Firewall (47990/47988/5353),
 ; optional auto-start & optional SYSTEM Service for UAC/Lock-Screen control.
 
 #define MyAppName "Strata Remote"
-#define MyAppVersion "5.1.1"
+#define MyAppVersion "5.1.2"
 #define MyAppPublisher "Strata Remote"
 #define MyAppExeName "lumadesk-host.exe"
 
@@ -16,7 +16,7 @@ DefaultDirName={autopf}\Strata Remote
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=..\dist
-OutputBaseFilename=StrataRemote-Setup-5.1.1-x64
+OutputBaseFilename=StrataRemote-Setup-5.1.2-x64
 SetupIconFile=..\host-windows\crates\lumadesk-host\assets\strata.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max

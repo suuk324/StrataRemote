@@ -1,5 +1,388 @@
 import SwiftUI
 
+enum KeyboardInputBarMode: String, CaseIterable {
+    case direct = "直打"
+    case preview = "预览发送"
+}
+
+/// Shared live IME composing/committed echo & preview-send state across Native IME and PC Full Keyboard.
+final class KeyboardInputPreviewState: ObservableObject {
+    @Published var inputMode: KeyboardInputBarMode = .direct
+    @Published var isCollapsed: Bool = false
+    @Published var composingText: String = ""
+    @Published var recentCommittedEcho: String = ""
+    @Published var draftText: String = ""
+    @Published var isDraftFieldFocused: Bool = false
+    @Published var manualAvoidanceOffsetPt: CGFloat = 0
+
+    func appendCommittedEcho(_ text: String) {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: "↵")
+            .replacingOccurrences(of: "\t", with: "⇥")
+        guard !normalized.isEmpty else { return }
+        let combined = recentCommittedEcho + normalized
+        recentCommittedEcho = combined.count > 24 ? String(combined.suffix(24)) : combined
+    }
+
+    func backspaceCommittedEcho() {
+        guard !recentCommittedEcho.isEmpty else { return }
+        recentCommittedEcho.removeLast()
+    }
+
+    func appendDraft(_ text: String) {
+        guard !text.isEmpty else { return }
+        draftText.append(text)
+    }
+
+    func backspaceDraft() {
+        guard !draftText.isEmpty else { return }
+        draftText.removeLast()
+    }
+
+    func resetOnKeyboardDismiss() {
+        composingText = ""
+        isDraftFieldFocused = false
+        manualAvoidanceOffsetPt = 0
+    }
+}
+
+/// Sleek collapsible 1-line Live Input Echo & Preview-Send Strip with manual vertical screen nudge (`↑/↓/复位`).
+struct KeyboardLiveEchoBar: View {
+    @ObservedObject var state: KeyboardInputPreviewState
+    let onSendPreviewText: (String) -> Void
+    var embedded: Bool = false
+    var onDismissKeyboard: (() -> Void)? = nil
+
+    @FocusState private var draftFocused: Bool
+
+    var body: some View {
+        Group {
+            if state.isCollapsed {
+                collapsedBar
+            } else {
+                expandedBar
+            }
+        }
+        .onChange(of: draftFocused) { focused in
+            if state.isDraftFieldFocused != focused {
+                state.isDraftFieldFocused = focused
+            }
+        }
+        .onChange(of: state.isDraftFieldFocused) { focused in
+            if draftFocused != focused {
+                draftFocused = focused
+            }
+        }
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var collapsedBar: some View {
+        HStack(spacing: 6) {
+            modePill
+
+            if !state.composingText.isEmpty {
+                Text(state.composingText)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(LumaTheme.brandCyan)
+                    .lineLimit(1)
+            } else {
+                Text("输入回显已收起")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            nudgeControls
+
+            Button {
+                StrataHaptics.light()
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    state.isCollapsed = false
+                }
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 11, weight: .bold))
+                    .frame(width: 26, height: 24)
+                    .background(Color.white.opacity(0.14), in: Circle())
+                    .foregroundStyle(.white.opacity(0.9))
+            }
+            .buttonStyle(.plain)
+
+            if let onDismissKeyboard {
+                Button {
+                    StrataHaptics.light()
+                    draftFocused = false
+                    state.resetOnKeyboardDismiss()
+                    onDismissKeyboard()
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.system(size: 11, weight: .bold))
+                        .frame(width: 26, height: 24)
+                        .background(Color.white.opacity(0.14), in: Circle())
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .modifier(EchoBarContainerModifier(embedded: embedded))
+    }
+
+    private var expandedBar: some View {
+        HStack(spacing: 6) {
+            modePill
+
+            if state.inputMode == .direct {
+                directEchoArea
+            } else {
+                previewComposeArea
+            }
+
+            nudgeControls
+
+            Button {
+                StrataHaptics.light()
+                draftFocused = false
+                state.isDraftFieldFocused = false
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    state.isCollapsed = true
+                }
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .bold))
+                    .frame(width: 26, height: 28)
+                    .background(Color.white.opacity(0.14), in: Circle())
+                    .foregroundStyle(.white.opacity(0.88))
+            }
+            .buttonStyle(.plain)
+
+            if let onDismissKeyboard {
+                Button {
+                    StrataHaptics.light()
+                    draftFocused = false
+                    state.resetOnKeyboardDismiss()
+                    onDismissKeyboard()
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.system(size: 11, weight: .bold))
+                        .frame(width: 26, height: 28)
+                        .background(Color.white.opacity(0.14), in: Circle())
+                        .foregroundStyle(.white.opacity(0.88))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .modifier(EchoBarContainerModifier(embedded: embedded))
+    }
+
+    private var modePill: some View {
+        Button {
+            StrataHaptics.selection()
+            withAnimation(.easeInOut(duration: 0.14)) {
+                if state.inputMode == .direct {
+                    state.inputMode = .preview
+                } else {
+                    state.inputMode = .direct
+                    state.isDraftFieldFocused = false
+                    draftFocused = false
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: state.inputMode == .direct ? "bolt.fill" : "text.bubble.fill")
+                    .font(.system(size: 9.5, weight: .bold))
+                Text(state.inputMode.rawValue)
+                    .font(.system(size: 11, weight: .bold))
+            }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(
+                state.inputMode == .direct ? Color.white.opacity(0.18) : LumaTheme.brandBlue,
+                in: Capsule()
+            )
+            .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var directEchoArea: some View {
+        HStack(spacing: 4) {
+            if state.recentCommittedEcho.isEmpty && state.composingText.isEmpty {
+                Text("直打实时回显 · 拼音与输入实时预览")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.48))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(spacing: 2) {
+                    if !state.recentCommittedEcho.isEmpty {
+                        Text(state.recentCommittedEcho)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
+                    if !state.composingText.isEmpty {
+                        Text(state.composingText)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(LumaTheme.brandCyan)
+                            .underline()
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if !state.recentCommittedEcho.isEmpty {
+                    Button {
+                        state.recentCommittedEcho = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 28)
+        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .frame(maxWidth: .infinity)
+    }
+
+    private var previewComposeArea: some View {
+        HStack(spacing: 5) {
+            HStack(spacing: 4) {
+                TextField("输入或编辑文本后点发送…", text: $state.draftText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white)
+                    .focused($draftFocused)
+                    .submitLabel(.send)
+                    .onSubmit { sendDraftIfNeeded() }
+
+                if !state.composingText.isEmpty && !draftFocused {
+                    Text(state.composingText)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(LumaTheme.brandCyan)
+                        .underline()
+                        .lineLimit(1)
+                }
+
+                if !state.draftText.isEmpty {
+                    Button {
+                        state.draftText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            Button {
+                sendDraftIfNeeded()
+            } label: {
+                Text("发送")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(
+                        state.draftText.isEmpty ? Color.white.opacity(0.12) : LumaTheme.brandBlue,
+                        in: Capsule()
+                    )
+                    .foregroundStyle(state.draftText.isEmpty ? .white.opacity(0.45) : .white)
+            }
+            .buttonStyle(.plain)
+            .disabled(state.draftText.isEmpty)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var nudgeControls: some View {
+        HStack(spacing: 3) {
+            Button {
+                StrataHaptics.light()
+                state.manualAvoidanceOffsetPt = min(220, state.manualAvoidanceOffsetPt + 28)
+            } label: {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .frame(width: 24, height: state.isCollapsed ? 24 : 28)
+                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .foregroundStyle(.white.opacity(0.88))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("画面上移")
+
+            Button {
+                StrataHaptics.light()
+                state.manualAvoidanceOffsetPt = max(-220, state.manualAvoidanceOffsetPt - 28)
+            } label: {
+                Image(systemName: "arrow.down")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .frame(width: 24, height: state.isCollapsed ? 24 : 28)
+                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .foregroundStyle(.white.opacity(0.88))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("画面下移")
+
+            if abs(state.manualAvoidanceOffsetPt) > 1 {
+                Button {
+                    StrataHaptics.selection()
+                    state.manualAvoidanceOffsetPt = 0
+                } label: {
+                    Text("复位")
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 6)
+                        .frame(height: state.isCollapsed ? 24 : 28)
+                        .background(LumaTheme.brandCyan.opacity(0.28), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .foregroundStyle(LumaTheme.brandCyan)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func sendDraftIfNeeded() {
+        let text = state.draftText
+        guard !text.isEmpty else { return }
+        StrataHaptics.light()
+        state.draftText = ""
+        state.appendCommittedEcho(text)
+        onSendPreviewText(text)
+    }
+}
+
+private struct EchoBarContainerModifier: ViewModifier {
+    let embedded: Bool
+
+    func body(content: Content) -> some View {
+        if embedded {
+            content
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        } else {
+            content
+                .strataLiquidGlass(cornerRadius: 14, tint: Color.black.opacity(0.40), dark: true, shadowRadius: 10)
+                .padding(.horizontal, 6)
+        }
+    }
+}
+
 private struct PCKeySpec: Identifiable {
     let id: String
     let label: String
@@ -46,6 +429,8 @@ struct KeyboardShortcutBarView: View {
     let onSwitchToNativeIme: () -> Void
     let onDismiss: () -> Void
     @Binding var opacity: Double
+    @ObservedObject var previewState: KeyboardInputPreviewState
+    var onSendPreviewText: (String) -> Void = { _ in }
 
     @State private var activeTab: PCKeyboardTab = .standard
     @State private var stickyCtrl = false
@@ -116,6 +501,12 @@ struct KeyboardShortcutBarView: View {
 
     var body: some View {
         VStack(spacing: 6) {
+            KeyboardLiveEchoBar(
+                state: previewState,
+                onSendPreviewText: onSendPreviewText,
+                embedded: true
+            )
+
             // Top Utility Bar (horizontally adaptive so iPhone 390pt portrait never clips)
             HStack(spacing: 6) {
                 Button {

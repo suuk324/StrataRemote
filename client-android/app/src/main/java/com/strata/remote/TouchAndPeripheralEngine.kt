@@ -72,8 +72,12 @@ object TouchCoordinateMath {
         zoom: Float,
         panX: Float,
         panY: Float,
-    ): Pair<Int, Int> {
-        if (viewWidth <= 0f || viewHeight <= 0f) return 32768 to 32768
+        keyboardShiftPx: Float = 0f,
+        clampForDrag: Boolean = false,
+    ): Pair<Int, Int>? {
+        if (viewWidth <= 0f || viewHeight <= 0f) {
+            return if (clampForDrag) 32768 to 32768 else null
+        }
         val rendered = RenderedVideoViewport.computeRenderedRect(
             viewW = viewWidth,
             viewH = viewHeight,
@@ -83,7 +87,15 @@ object TouchCoordinateMath {
             zoom = zoom,
             panX = panX,
             panY = panY,
+            keyboardShiftPx = keyboardShiftPx,
         )
+        if (!clampForDrag) {
+            if (screenX < rendered[0] || screenX > rendered[2] ||
+                screenY < rendered[1] || screenY > rendered[3]
+            ) {
+                return null
+            }
+        }
         val rw = (rendered[2] - rendered[0]).coerceAtLeast(1f)
         val rh = (rendered[3] - rendered[1]).coerceAtLeast(1f)
         val nx = (((screenX - rendered[0]) / rw).coerceIn(0f, 1f) * 65535f).roundToInt()
@@ -106,6 +118,69 @@ object TouchCoordinateMath {
     fun applyTrackpadAccel(dx: Float, dy: Float, baseSensitivity: Float = 1.25f): Pair<Int, Int> {
         val (sx, sy) = applyTrackpadAccelFloat(dx, dy, baseSensitivity)
         return sx.roundToInt() to sy.roundToInt()
+    }
+}
+
+object KeyboardAvoidanceMath {
+    fun selectAnchorNormY(
+        touchMode: TouchControlMode,
+        lastTouchAnchorNormY: Float?,
+        cursorNormY: Float,
+        cursorMovedRecently: Boolean,
+    ): Float {
+        val clampedCursor = cursorNormY.coerceIn(0f, 1f)
+        return when (touchMode) {
+            TouchControlMode.DIRECT_TOUCH, TouchControlMode.TABLET_MULTI -> {
+                lastTouchAnchorNormY?.coerceIn(0f, 1f) ?: clampedCursor
+            }
+            TouchControlMode.TRACKPAD, TouchControlMode.GAME_MOUSE -> {
+                if (cursorMovedRecently || lastTouchAnchorNormY == null) {
+                    clampedCursor
+                } else {
+                    lastTouchAnchorNormY.coerceIn(0f, 1f)
+                }
+            }
+        }
+    }
+
+    fun computeTotalObstructionPx(
+        imeHeightPx: Float,
+        shortcutAndPreviewBarHeightPx: Float,
+        extraPaddingPx: Float = 0f,
+    ): Float {
+        val ime = imeHeightPx.coerceAtLeast(0f)
+        val bar = shortcutAndPreviewBarHeightPx.coerceAtLeast(0f)
+        if (ime <= 0f && bar <= 0f) return 0f
+        return ime + bar + extraPaddingPx.coerceAtLeast(0f)
+    }
+
+    fun computeShiftPx(
+        viewHeight: Float,
+        renderedRectPx: FloatArray,
+        currentShiftPx: Float,
+        anchorNormY: Float,
+        totalObstructionPx: Float,
+        manualOffsetPx: Float = 0f,
+    ): Float {
+        if (viewHeight <= 1f || totalObstructionPx <= 1f) return 0f
+        val rectHeightPx = renderedRectPx[3] - renderedRectPx[1]
+        if (rectHeightPx <= 1f) return 0f
+        val clampedAnchor = anchorNormY.coerceIn(0f, 1f)
+        val unshiftedTopY = renderedRectPx[1] + currentShiftPx
+        val unshiftedBottomY = renderedRectPx[3] + currentShiftPx
+        val unshiftedAnchorY = unshiftedTopY + rectHeightPx * clampedAnchor
+        val visibleBottom = (viewHeight - totalObstructionPx).coerceAtLeast(0f)
+
+        val autoShiftPx = if (unshiftedAnchorY > visibleBottom) {
+            unshiftedAnchorY - visibleBottom
+        } else {
+            0f
+        }
+        val maxShiftPx = minOf(
+            (unshiftedBottomY - maxOf(24f, visibleBottom * 0.25f)).coerceAtLeast(0f),
+            rectHeightPx * 0.85f,
+        ).coerceAtLeast(0f)
+        return (autoShiftPx + manualOffsetPx).coerceIn(0f, maxShiftPx)
     }
 }
 
@@ -164,10 +239,33 @@ class TouchAndPeripheralController(
     @Volatile
     var trackpadSensitivity: Float = 1.25f
 
+    @Volatile
+    var stylusPressureEnabled: Boolean = true
+
+    @Volatile
+    var keyboardShiftPx: Float = 0f
+
     var videoWidth: Int = 1920
     var videoHeight: Int = 1080
     var viewWidth: Float = 1920f
     var viewHeight: Float = 1080f
+
+    var lastTouchAnchorNormY: Float? = null
+        private set
+    var lastCursorNormY: Float = 0.5f
+        private set
+    var lastCursorMoveMs: Long = 0L
+        private set
+
+    var onTouchAnchorUpdated: ((Float) -> Unit)? = null
+    var onCursorMovedForAvoidance: ((Float) -> Unit)? = null
+
+    fun onRemoteCursorNormMoved(nx: Float, ny: Float) {
+        val clampedY = ny.coerceIn(0f, 1f)
+        lastCursorNormY = clampedY
+        lastCursorMoveMs = System.currentTimeMillis()
+        onCursorMovedForAvoidance?.invoke(clampedY)
+    }
 
     var zoom: Float = 1f
         private set
@@ -230,6 +328,8 @@ class TouchAndPeripheralController(
 
     // Active multi-touch, stylus, external mouse, and virtual key tracking for leak-free releaseAllInputs()
     private val activeMultiTouchNorm = LinkedHashMap<Long, Pair<Int, Int>>()
+    private val tabletPointerIdToNativeId = LinkedHashMap<Int, Long>()
+    private var nextNativeTouchId = 1L
     private var activeStylusDown = false
     private var lastStylusNorm: Pair<Int, Int> = 32768 to 32768
     private val heldExternalMouseButtons = LinkedHashSet<Int>()
@@ -252,6 +352,7 @@ class TouchAndPeripheralController(
     private var padRx = 0
     private var padRy = 0
     private var chordTriggered = false
+    private var virtualGamepadActive = false
     private var lastGamepadNeutralSent = true
     private var lastGamepadTuple: IntArray? = null
 
@@ -352,6 +453,7 @@ class TouchAndPeripheralController(
             }
             activeMultiTouchNorm.clear()
         }
+        tabletPointerIdToNativeId.clear()
 
         if (activeStylusDown) {
             activeStylusDown = false
@@ -386,7 +488,8 @@ class TouchAndPeripheralController(
         }
 
         val hadGamepadActivity = padButtons != 0 || padLt != 0 || padRt != 0 ||
-            padLx != 0 || padLy != 0 || padRx != 0 || padRy != 0 || !lastGamepadNeutralSent
+            padLx != 0 || padLy != 0 || padRx != 0 || padRy != 0 ||
+            virtualGamepadActive || !lastGamepadNeutralSent
         padButtons = 0
         padLt = 0
         padRt = 0
@@ -395,6 +498,7 @@ class TouchAndPeripheralController(
         padRx = 0
         padRy = 0
         chordTriggered = false
+        virtualGamepadActive = false
         if (hadGamepadActivity) {
             val neutral = BinaryInputItem.GamepadState(0, 0, 0, 0, 0, 0, 0)
             releases.add(neutral)
@@ -656,7 +760,43 @@ class TouchAndPeripheralController(
         } else {
             heldVirtualKeys.remove(vk to scan)
         }
-        sendBinaryInput(InputBinaryCodec.encodeBatch(listOf(BinaryInputItem.Key(vk, scan, down, extended))))
+        dispatchInputItems(listOf(BinaryInputItem.Key(vk, scan, down, extended)), reliable = !down)
+    }
+
+    fun sendVirtualBatch(items: List<BinaryInputItem>) {
+        if (items.isEmpty()) return
+        val filtered = ArrayList<BinaryInputItem>(items.size)
+        var hasRelease = false
+        for (item in items) {
+            when (item) {
+                is BinaryInputItem.Key -> {
+                    if (item.down) {
+                        if (!canControl) continue
+                        heldVirtualKeys[item.vk to item.scancode] = item.extended
+                    } else {
+                        heldVirtualKeys.remove(item.vk to item.scancode)
+                        hasRelease = true
+                    }
+                    filtered.add(item)
+                }
+                is BinaryInputItem.MouseButton -> {
+                    if (item.down) {
+                        if (!canControl) continue
+                        heldVirtualMouseButtons.add(item.button)
+                    } else {
+                        heldVirtualMouseButtons.remove(item.button)
+                        hasRelease = true
+                    }
+                    filtered.add(item)
+                }
+                else -> {
+                    if (canControl) filtered.add(item)
+                }
+            }
+        }
+        if (filtered.isNotEmpty()) {
+            dispatchInputItems(filtered, reliable = hasRelease)
+        }
     }
 
     fun sendUnicodeText(text: String) {
@@ -669,6 +809,15 @@ class TouchAndPeripheralController(
         }
     }
 
+    fun sendMouseMoveAbs(xNorm: Int, yNorm: Int) {
+        if (!canControl) return
+        sendBinaryInput(
+            InputBinaryCodec.encodeBatch(
+                listOf(BinaryInputItem.MouseMoveAbs(xNorm.coerceIn(0, 65535), yNorm.coerceIn(0, 65535))),
+            ),
+        )
+    }
+
     fun sendMouseButton(button: Int, down: Boolean) {
         if (down) {
             if (!canControl) return
@@ -676,7 +825,7 @@ class TouchAndPeripheralController(
         } else {
             heldVirtualMouseButtons.remove(button)
         }
-        sendBinaryInput(InputBinaryCodec.encodeBatch(listOf(BinaryInputItem.MouseButton(button, down))))
+        dispatchInputItems(listOf(BinaryInputItem.MouseButton(button, down)), reliable = !down)
     }
 
     fun sendMouseClick(button: Int) {
@@ -710,7 +859,11 @@ class TouchAndPeripheralController(
         rx: Int,
         ry: Int,
     ) {
-        if (!canControl) return
+        val isNeutral = buttons == 0 && lt == 0 && rt == 0 && lx == 0 && ly == 0 && rx == 0 && ry == 0
+        if (!canControl && !isNeutral) return
+        virtualGamepadActive = !isNeutral
+        lastGamepadNeutralSent = isNeutral
+        lastGamepadTuple = intArrayOf(buttons, lt, rt, lx, ly, rx, ry)
         sendBinaryInput(
             InputBinaryCodec.encodeBatch(
                 listOf(BinaryInputItem.GamepadState(buttons, lt, rt, lx, ly, rx, ry)),
@@ -754,8 +907,11 @@ class TouchAndPeripheralController(
             MotionEvent.ACTION_MOVE -> {
                 setExternalMouseActive(true)
                 if (canControl) {
-                    val (nx, ny) = toNormalized(event.x, event.y)
-                    items.add(BinaryInputItem.MouseMoveAbs(nx, ny))
+                    val clampForDrag = heldExternalMouseButtons.isNotEmpty()
+                    val pos = toNormalizedOrNull(event.x, event.y, clampForDrag = clampForDrag)
+                    if (pos != null) {
+                        items.add(BinaryInputItem.MouseMoveAbs(pos.first, pos.second))
+                    }
                 }
             }
             MotionEvent.ACTION_HOVER_EXIT -> {
@@ -775,12 +931,16 @@ class TouchAndPeripheralController(
             MotionEvent.ACTION_BUTTON_PRESS -> {
                 setExternalMouseActive(true)
                 if (canControl) {
-                    val (nx, ny) = toNormalized(event.x, event.y)
-                    items.add(BinaryInputItem.MouseMoveAbs(nx, ny))
-                    buttonCodeFromEvent(event.actionButton)?.let { btn ->
-                        heldExternalMouseButtons.add(btn)
-                        items.add(BinaryInputItem.MouseButton(btn, true))
-                    } ?: syncExternalMouseButtonState(event.buttonState, fallbackPrimaryIfEmpty = true, items = items)
+                    val pos = toNormalizedOrNull(event.x, event.y, clampForDrag = false)
+                    if (pos != null) {
+                        val (nx, ny) = pos
+                        recordTouchAnchor(ny)
+                        items.add(BinaryInputItem.MouseMoveAbs(nx, ny))
+                        buttonCodeFromEvent(event.actionButton)?.let { btn ->
+                            heldExternalMouseButtons.add(btn)
+                            items.add(BinaryInputItem.MouseButton(btn, true))
+                        } ?: syncExternalMouseButtonState(event.buttonState, fallbackPrimaryIfEmpty = true, items = items)
+                    }
                 }
             }
             MotionEvent.ACTION_BUTTON_RELEASE -> {
@@ -789,6 +949,10 @@ class TouchAndPeripheralController(
                         items.add(BinaryInputItem.MouseButton(btn, false))
                     }
                 } ?: syncExternalMouseButtonState(event.buttonState, fallbackPrimaryIfEmpty = false, items = items)
+                if (items.isNotEmpty()) {
+                    dispatchInputItems(items, reliable = true)
+                    return true
+                }
             }
         }
         if (items.isNotEmpty()) {
@@ -803,19 +967,27 @@ class TouchAndPeripheralController(
     private fun handleExternalMouseTouch(event: MotionEvent): Boolean {
         setExternalMouseActive(true)
         val items = mutableListOf<BinaryInputItem>()
-        val (nx, ny) = toNormalized(event.x, event.y)
+        var hasRelease = false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> if (canControl) {
-                items.add(BinaryInputItem.MouseMoveAbs(nx, ny))
+                val pos = toNormalizedOrNull(event.x, event.y, clampForDrag = false) ?: return false
+                recordTouchAnchor(pos.second)
+                items.add(BinaryInputItem.MouseMoveAbs(pos.first, pos.second))
                 syncExternalMouseButtonState(event.buttonState, fallbackPrimaryIfEmpty = true, items = items)
             }
             MotionEvent.ACTION_MOVE -> if (canControl) {
-                items.add(BinaryInputItem.MouseMoveAbs(nx, ny))
+                val clampForDrag = heldExternalMouseButtons.isNotEmpty()
+                val pos = toNormalizedOrNull(event.x, event.y, clampForDrag = clampForDrag) ?: return false
+                items.add(BinaryInputItem.MouseMoveAbs(pos.first, pos.second))
                 syncExternalMouseButtonState(event.buttonState, fallbackPrimaryIfEmpty = false, items = items)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                hasRelease = true
                 if (canControl) {
-                    items.add(BinaryInputItem.MouseMoveAbs(nx, ny))
+                    val pos = toNormalizedOrNull(event.x, event.y, clampForDrag = true)
+                    if (pos != null) {
+                        items.add(BinaryInputItem.MouseMoveAbs(pos.first, pos.second))
+                    }
                 }
                 if (heldExternalMouseButtons.isNotEmpty()) {
                     for (btn in heldExternalMouseButtons) {
@@ -827,12 +999,17 @@ class TouchAndPeripheralController(
                 }
             }
         }
-        if (items.isNotEmpty()) sendBinaryInput(InputBinaryCodec.encodeBatch(items))
+        if (items.isNotEmpty()) {
+            if (hasRelease) {
+                dispatchInputItems(items, reliable = true)
+            } else {
+                sendBinaryInput(InputBinaryCodec.encodeBatch(items))
+            }
+        }
         return true
     }
 
     private fun handleStylusEvent(event: MotionEvent): Boolean {
-        val (nx, ny) = toNormalized(event.x, event.y)
         val toolType = if (event.pointerCount > 0) event.getToolType(0) else MotionEvent.TOOL_TYPE_STYLUS
         val fields = StylusInputMath.computeFields(
             actionMasked = event.actionMasked,
@@ -840,32 +1017,52 @@ class TouchAndPeripheralController(
             buttonState = event.buttonState,
             rawPressure = event.pressure,
         )
-        when (fields.phase) {
-            TouchPhase.DOWN, TouchPhase.MOVE -> {
+        val mappedPos: Pair<Int, Int> = when (fields.phase) {
+            TouchPhase.DOWN -> {
                 if (!canControl) return false
+                val pos = toNormalizedOrNull(event.x, event.y, clampForDrag = false) ?: return false
                 activeStylusDown = true
-                lastStylusNorm = nx to ny
+                lastStylusNorm = pos
+                recordTouchAnchor(pos.second)
+                pos
+            }
+            TouchPhase.MOVE -> {
+                if (!canControl) return false
+                val pos = toNormalizedOrNull(event.x, event.y, clampForDrag = activeStylusDown) ?: return false
+                activeStylusDown = true
+                lastStylusNorm = pos
+                pos
             }
             TouchPhase.HOVER -> {
                 if (!canControl) return false
+                val pos = toNormalizedOrNull(event.x, event.y, clampForDrag = false) ?: return false
                 activeStylusDown = false
-                lastStylusNorm = nx to ny
+                lastStylusNorm = pos
+                pos
             }
             else -> {
                 if (!activeStylusDown && !canControl) return false
                 activeStylusDown = false
+                toNormalizedOrNull(event.x, event.y, clampForDrag = true) ?: lastStylusNorm
             }
+        }
+        val (nx, ny) = mappedPos
+        val effectivePressure = if (!stylusPressureEnabled && (fields.phase == TouchPhase.DOWN || fields.phase == TouchPhase.MOVE)) {
+            512
+        } else {
+            fields.pressure
         }
         val tiltRad = event.getAxisValue(MotionEvent.AXIS_TILT)
         val orient = event.getAxisValue(MotionEvent.AXIS_ORIENTATION)
         val deg = Math.toDegrees(tiltRad.toDouble()).toFloat().coerceIn(-90f, 90f)
         val tx = (deg * kotlin.math.sin(orient)).roundToInt().coerceIn(-90, 90)
         val ty = (deg * kotlin.math.cos(orient)).roundToInt().coerceIn(-90, 90)
-        sendBinaryInput(
-            InputBinaryCodec.encodeBatch(
-                listOf(BinaryInputItem.PenContact(fields.phase, nx, ny, fields.pressure, tx, ty, fields.buttons)),
-            ),
-        )
+        val pkt = BinaryInputItem.PenContact(fields.phase, nx, ny, effectivePressure, tx, ty, fields.buttons)
+        if (fields.phase == TouchPhase.UP || fields.phase == TouchPhase.CANCEL) {
+            sendBinaryInput(InputBinaryCodec.encodeBatch(listOf(pkt)))
+        } else {
+            sendBinaryInput(InputBinaryCodec.encodeBatch(listOf(pkt)))
+        }
         return true
     }
 
@@ -901,9 +1098,14 @@ class TouchAndPeripheralController(
                 threeFingerTriggered = false
                 // Defer emitting LEFT down until 1-finger drag begins or tap commits on UP so
                 // 2-finger pinch/scroll/right-tap gestures never misfire a stray left-down click.
+                // Also ignore touches that begin outside the rendered video rect (black bars).
                 leftButtonDown = false
-                pendingDirectLeftDown = canControl
-                pendingDirectDownNorm = if (canControl) toNormalized(p0.x, p0.y) else null
+                val downNorm = if (canControl) toNormalizedOrNull(p0.x, p0.y, clampForDrag = false) else null
+                pendingDirectLeftDown = canControl && downNorm != null
+                pendingDirectDownNorm = downNorm
+                if (downNorm != null) {
+                    recordTouchAnchor(downNorm.second)
+                }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 pendingDirectLeftDown = false
@@ -936,21 +1138,25 @@ class TouchAndPeripheralController(
                             onTransformChanged(zoom, panX, panY)
                         }
                     } else if (pendingDirectLeftDown && primaryMoved) {
-                        val downNorm = pendingDirectDownNorm ?: toNormalized(primaryDownX, primaryDownY)
+                        val downNorm = pendingDirectDownNorm ?: toNormalizedOrNull(primaryDownX, primaryDownY, clampForDrag = false)
                         pendingDirectLeftDown = false
                         pendingDirectDownNorm = null
-                        leftButtonDown = true
-                        val (nx, ny) = toNormalized(active.x, active.y)
-                        dispatchInputItems(
-                            listOf(
-                                BinaryInputItem.MouseMoveAbs(downNorm.first, downNorm.second),
-                                BinaryInputItem.MouseButton(MouseBtn.LEFT, true),
-                                BinaryInputItem.MouseMoveAbs(nx, ny),
-                            ),
-                            reliable = true,
-                        )
+                        if (downNorm != null) {
+                            leftButtonDown = true
+                            val (nx, ny) = toNormalizedOrNull(active.x, active.y, clampForDrag = true)!!
+                            // Drag start goes over fast UDP only (never dual-sent via reliable control stream).
+                            sendBinaryInput(
+                                InputBinaryCodec.encodeBatch(
+                                    listOf(
+                                        BinaryInputItem.MouseMoveAbs(downNorm.first, downNorm.second),
+                                        BinaryInputItem.MouseButton(MouseBtn.LEFT, true),
+                                        BinaryInputItem.MouseMoveAbs(nx, ny),
+                                    ),
+                                ),
+                            )
+                        }
                     } else if (leftButtonDown) {
-                        val (nx, ny) = toNormalized(active.x, active.y)
+                        val (nx, ny) = toNormalizedOrNull(active.x, active.y, clampForDrag = true)!!
                         sendBinaryInput(InputBinaryCodec.encodeBatch(listOf(BinaryInputItem.MouseMoveAbs(nx, ny))))
                     }
                 } else if (pointers.size == 2) {
@@ -1003,16 +1209,19 @@ class TouchAndPeripheralController(
                     if (canControl && !twoFingerScrollMoved && !twoFingerPinched && (eventTimeMs - twoFingerDownMs) < 280L) {
                         val midX = (pointers[0].x + pointers[1].x) * 0.5f
                         val midY = (pointers[0].y + pointers[1].y) * 0.5f
-                        val (nx, ny) = toNormalized(midX, midY)
-                        sendBinaryInput(
-                            InputBinaryCodec.encodeBatch(
-                                listOf(
-                                    BinaryInputItem.MouseMoveAbs(nx, ny),
-                                    BinaryInputItem.MouseButton(MouseBtn.RIGHT, true),
-                                    BinaryInputItem.MouseButton(MouseBtn.RIGHT, false),
+                        val midPos = toNormalizedOrNull(midX, midY, clampForDrag = false)
+                        if (midPos != null) {
+                            val (nx, ny) = midPos
+                            sendBinaryInput(
+                                InputBinaryCodec.encodeBatch(
+                                    listOf(
+                                        BinaryInputItem.MouseMoveAbs(nx, ny),
+                                        BinaryInputItem.MouseButton(MouseBtn.RIGHT, true),
+                                        BinaryInputItem.MouseButton(MouseBtn.RIGHT, false),
+                                    ),
                                 ),
-                            ),
-                        )
+                            )
+                        }
                     }
                     primaryPointerId = rem.id
                     primaryDownX = rem.x
@@ -1031,13 +1240,14 @@ class TouchAndPeripheralController(
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val hadPendingTap = pendingDirectLeftDown
+                val downNormSnapshot = pendingDirectDownNorm
                 pendingDirectLeftDown = false
                 pendingDirectDownNorm = null
                 val active = pointers.firstOrNull { it.id == primaryPointerId } ?: pointers[0]
                 if (leftButtonDown) {
                     leftButtonDown = false
                     val items = if (actionMasked == MotionEvent.ACTION_UP) {
-                        val (nx, ny) = toNormalized(active.x, active.y)
+                        val (nx, ny) = toNormalizedOrNull(active.x, active.y, clampForDrag = true)!!
                         listOf(
                             BinaryInputItem.MouseMoveAbs(nx, ny),
                             BinaryInputItem.MouseButton(MouseBtn.LEFT, false),
@@ -1054,15 +1264,20 @@ class TouchAndPeripheralController(
                     !twoFingerPinched &&
                     !threeFingerTriggered
                 ) {
-                    val (nx, ny) = toNormalized(active.x, active.y)
-                    dispatchInputItems(
-                        listOf(
-                            BinaryInputItem.MouseMoveAbs(nx, ny),
-                            BinaryInputItem.MouseButton(MouseBtn.LEFT, true),
-                            BinaryInputItem.MouseButton(MouseBtn.LEFT, false),
-                        ),
-                        reliable = true,
-                    )
+                    val tapPos = toNormalizedOrNull(active.x, active.y, clampForDrag = false) ?: downNormSnapshot
+                    if (tapPos != null && toNormalizedOrNull(active.x, active.y, clampForDrag = false) != null) {
+                        val (nx, ny) = tapPos
+                        // Emit full click batch ONLY via UDP so 5G SCTP/QUIC re-delivery never causes double-taps.
+                        sendBinaryInput(
+                            InputBinaryCodec.encodeBatch(
+                                listOf(
+                                    BinaryInputItem.MouseMoveAbs(nx, ny),
+                                    BinaryInputItem.MouseButton(MouseBtn.LEFT, true),
+                                    BinaryInputItem.MouseButton(MouseBtn.LEFT, false),
+                                ),
+                            ),
+                        )
+                    }
                 }
                 primaryPointerId = -1
                 twoFingerScrollMoved = false
@@ -1082,6 +1297,14 @@ class TouchAndPeripheralController(
             pointers = extractPointers(event),
         )
 
+    private fun allocateNativeTouchId(pointerId: Int): Long {
+        tabletPointerIdToNativeId[pointerId]?.let { return it }
+        val allocated = nextNativeTouchId
+        nextNativeTouchId = if (nextNativeTouchId >= Int.MAX_VALUE.toLong()) 1L else nextNativeTouchId + 1L
+        tabletPointerIdToNativeId[pointerId] = allocated
+        return allocated
+    }
+
     fun handleMultiTouchTabletStep(
         actionMasked: Int,
         actionIndex: Int,
@@ -1096,19 +1319,33 @@ class TouchAndPeripheralController(
                 if (!canControl) return false
                 for (i in 0 until count) {
                     val p = pointers[i]
-                    val tid = p.id.toLong() + 1L
-                    val (nx, ny) = toNormalized(p.x, p.y)
-                    activeMultiTouchNorm[tid] = nx to ny
-                    val phase = if (i == actionIndex) TouchPhase.DOWN else TouchPhase.MOVE
-                    items.add(BinaryInputItem.TouchContact(tid, phase, nx, ny))
+                    if (i == actionIndex) {
+                        val strictPos = toNormalizedOrNull(p.x, p.y, clampForDrag = false)
+                        if (strictPos == null) {
+                            if (actionMasked == MotionEvent.ACTION_DOWN && tabletPointerIdToNativeId.isEmpty()) {
+                                return false
+                            }
+                            continue
+                        }
+                        val tid = allocateNativeTouchId(p.id)
+                        val (nx, ny) = strictPos
+                        activeMultiTouchNorm[tid] = nx to ny
+                        recordTouchAnchor(ny)
+                        items.add(BinaryInputItem.TouchContact(tid, TouchPhase.DOWN, nx, ny))
+                    } else {
+                        val existingTid = tabletPointerIdToNativeId[p.id] ?: continue
+                        val (nx, ny) = toNormalizedOrNull(p.x, p.y, clampForDrag = true)!!
+                        activeMultiTouchNorm[existingTid] = nx to ny
+                        items.add(BinaryInputItem.TouchContact(existingTid, TouchPhase.MOVE, nx, ny))
+                    }
                 }
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!canControl) return false
                 for (i in 0 until count) {
                     val p = pointers[i]
-                    val tid = p.id.toLong() + 1L
-                    val (nx, ny) = toNormalized(p.x, p.y)
+                    val tid = tabletPointerIdToNativeId[p.id] ?: continue
+                    val (nx, ny) = toNormalizedOrNull(p.x, p.y, clampForDrag = true)!!
                     activeMultiTouchNorm[tid] = nx to ny
                     items.add(BinaryInputItem.TouchContact(tid, TouchPhase.MOVE, nx, ny))
                 }
@@ -1117,14 +1354,14 @@ class TouchAndPeripheralController(
                 isRelease = true
                 for (i in 0 until count) {
                     val p = pointers[i]
-                    val tid = p.id.toLong() + 1L
-                    val (nx, ny) = toNormalized(p.x, p.y)
                     if (i == actionIndex) {
-                        val wasActive = activeMultiTouchNorm.remove(tid) != null
-                        if (wasActive || canControl) {
-                            items.add(BinaryInputItem.TouchContact(tid, TouchPhase.UP, nx, ny))
-                        }
+                        val tid = tabletPointerIdToNativeId.remove(p.id) ?: continue
+                        val lastValid = activeMultiTouchNorm.remove(tid)
+                        val pos = lastValid ?: toNormalizedOrNull(p.x, p.y, clampForDrag = true)!!
+                        items.add(BinaryInputItem.TouchContact(tid, TouchPhase.UP, pos.first, pos.second))
                     } else if (canControl) {
+                        val tid = tabletPointerIdToNativeId[p.id] ?: continue
+                        val (nx, ny) = toNormalizedOrNull(p.x, p.y, clampForDrag = true)!!
                         activeMultiTouchNorm[tid] = nx to ny
                         items.add(BinaryInputItem.TouchContact(tid, TouchPhase.MOVE, nx, ny))
                     }
@@ -1135,13 +1372,11 @@ class TouchAndPeripheralController(
                 val seen = HashSet<Long>(count)
                 for (i in 0 until count) {
                     val p = pointers[i]
-                    val tid = p.id.toLong() + 1L
+                    val tid = tabletPointerIdToNativeId.remove(p.id) ?: continue
                     seen.add(tid)
-                    val (nx, ny) = toNormalized(p.x, p.y)
-                    val wasActive = activeMultiTouchNorm.remove(tid) != null
-                    if (wasActive || canControl) {
-                        items.add(BinaryInputItem.TouchContact(tid, TouchPhase.CANCEL, nx, ny))
-                    }
+                    val lastValid = activeMultiTouchNorm.remove(tid)
+                    val pos = lastValid ?: toNormalizedOrNull(p.x, p.y, clampForDrag = true)!!
+                    items.add(BinaryInputItem.TouchContact(tid, TouchPhase.CANCEL, pos.first, pos.second))
                 }
                 if (activeMultiTouchNorm.isNotEmpty()) {
                     for ((tid, pos) in activeMultiTouchNorm.entries.toList()) {
@@ -1151,12 +1386,11 @@ class TouchAndPeripheralController(
                     }
                     activeMultiTouchNorm.clear()
                 }
+                tabletPointerIdToNativeId.clear()
             }
         }
-        if (items.isNotEmpty()) {
-            val reliable = isRelease || actionMasked == MotionEvent.ACTION_DOWN || actionMasked == MotionEvent.ACTION_POINTER_DOWN
-            dispatchInputItems(items, reliable = reliable)
-        }
+        if (items.isEmpty()) return false
+        dispatchInputItems(items, reliable = isRelease)
         return true
     }
 
@@ -1504,27 +1738,48 @@ class TouchAndPeripheralController(
         )
     }
 
+    private fun isIdempotentRelease(item: BinaryInputItem): Boolean = when (item) {
+        is BinaryInputItem.TouchContact -> item.phase == TouchPhase.UP || item.phase == TouchPhase.CANCEL
+        is BinaryInputItem.MouseButton -> !item.down
+        is BinaryInputItem.Key -> !item.down
+        else -> false
+    }
+
     private fun dispatchInputItems(items: List<BinaryInputItem>, reliable: Boolean = false) {
         if (items.isEmpty()) return
         sendBinaryInput(InputBinaryCodec.encodeBatch(items))
         if (reliable) {
-            sendReliableInput?.invoke(items)
+            val releasesOnly = items.filter(::isIdempotentRelease)
+            if (releasesOnly.isNotEmpty()) {
+                sendReliableInput?.invoke(releasesOnly)
+            }
         }
     }
 
-    private fun toNormalized(x: Float, y: Float): Pair<Int, Int> =
+    private fun recordTouchAnchor(ny: Int) {
+        val normY = (ny / 65535f).coerceIn(0f, 1f)
+        lastTouchAnchorNormY = normY
+        onTouchAnchorUpdated?.invoke(normY)
+    }
+
+    private fun toNormalizedOrNull(x: Float, y: Float, clampForDrag: Boolean = false): Pair<Int, Int>? =
         TouchCoordinateMath.screenToNormalized(
-            x,
-            y,
-            viewWidth,
-            viewHeight,
-            videoWidth,
-            videoHeight,
-            aspectMode,
-            zoom,
-            panX,
-            panY,
+            screenX = x,
+            screenY = y,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            aspectMode = aspectMode,
+            zoom = zoom,
+            panX = panX,
+            panY = panY,
+            keyboardShiftPx = keyboardShiftPx,
+            clampForDrag = clampForDrag,
         )
+
+    private fun toNormalized(x: Float, y: Float): Pair<Int, Int> =
+        toNormalizedOrNull(x, y, clampForDrag = true) ?: (32768 to 32768)
 
     private fun buttonCodeFromEvent(actionButton: Int): Int? = when (actionButton) {
         MotionEvent.BUTTON_PRIMARY -> MouseBtn.LEFT

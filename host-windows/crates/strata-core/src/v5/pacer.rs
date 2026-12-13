@@ -447,6 +447,15 @@ fn burst_ceiling_bytes(mtu: usize, rate_kbps: u32) -> usize {
     }
 }
 
+fn idle_burst_cap_bytes(mtu: usize, rate_kbps: u32) -> usize {
+    let mtu = mtu.clamp(1, MAX_BURST_BYTES);
+    if mtu >= 1300 && rate_kbps > 60_000 {
+        LAN_BURST_CAP_BYTES.max(mtu)
+    } else {
+        mtu.saturating_mul(5).min(burst_ceiling_bytes(mtu, rate_kbps))
+    }
+}
+
 fn run<F: FnMut(&PacedPacket) -> io::Result<()>>(
     shared: &Shared,
     realtime: Receiver<Vec<u8>>,
@@ -487,16 +496,17 @@ fn run<F: FnMut(&PacedPacket) -> io::Result<()>>(
         let bulk_rate = shared.bulk_kbps.load(Ordering::Relaxed).min(rate_kbps);
         let dt_secs = now.saturating_duration_since(*last).as_secs_f64();
         *last = now;
-        let idle_cap = mtu.min(1500) as f64;
+        let idle_cap = idle_burst_cap_bytes(mtu, rate_kbps) as f64;
         let main_cap = if backlog {
             burst_ceiling_bytes(mtu, rate_kbps) as f64
         } else {
             idle_cap
         };
+        let bulk_idle_cap = mtu.min(1500) as f64;
         let b_cap = if backlog {
             (burst_ceiling_bytes(mtu, bulk_rate.max(1)).min(WAN_BURST_CAP_BYTES)) as f64
         } else {
-            idle_cap
+            bulk_idle_cap
         };
         *tokens = (*tokens + dt_secs * rate_kbps as f64 * 125.0).min(main_cap);
         *bulk_tokens = (*bulk_tokens + dt_secs * bulk_rate as f64 * 125.0).min(b_cap);
@@ -520,10 +530,10 @@ fn run<F: FnMut(&PacedPacket) -> io::Result<()>>(
                 now,
                 had_shaped_backlog,
             );
-            let mtu = shared.mtu.load(Ordering::Acquire).clamp(1, MAX_BURST_BYTES);
-            let rate_kbps = shared.rate_kbps.load(Ordering::Relaxed).max(1);
-            let floor = -(burst_ceiling_bytes(mtu, rate_kbps) as f64);
-            tokens_bytes = (tokens_bytes - len).max(floor);
+            // Stream 0 Realtime (audio/cursor/control-acks) never drives video tokens negative.
+            if tokens_bytes > 0.0 {
+                tokens_bytes = (tokens_bytes - len).max(0.0);
+            }
             continue;
         }
         if let Ok(packet) = control.try_recv() {
@@ -672,5 +682,50 @@ fn run<F: FnMut(&PacedPacket) -> io::Result<()>>(
         } else {
             std::hint::spin_loop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_burst_cap_unblocks_frame_start_for_lan_and_wan() {
+        assert_eq!(idle_burst_cap_bytes(1360, 150_000), LAN_BURST_CAP_BYTES);
+        assert_eq!(idle_burst_cap_bytes(1180, 16_000), 1180 * 5);
+        assert_eq!(
+            idle_burst_cap_bytes(1180, 30_000),
+            burst_ceiling_bytes(1180, 30_000)
+        );
+        assert_eq!(idle_burst_cap_bytes(1100, 10_000), 1100 * 5);
+    }
+
+    #[test]
+    fn realtime_flood_never_starves_video_with_negative_token_debt() {
+        let (vid_tx, vid_rx) = mpsc::channel();
+        // Low 2 Mbps video rate with heavy 240Hz-like Stream 0 Realtime traffic (10 KB total).
+        let pacer = Pacer::spawn(1180, 2_000, 0, move |pkt| {
+            if pkt.class == PacketClass::Video {
+                let _ = vid_tx.send(Instant::now());
+            }
+            Ok(())
+        })
+        .unwrap();
+        let tx = pacer.sender();
+        for _ in 0..40 {
+            tx.try_send(PacedPacket {
+                class: PacketClass::Realtime,
+                bytes: vec![0xAA; 250],
+            })
+            .unwrap();
+        }
+        // Let Stream 0 drain, then publish a 1-packet video frame and ensure it emits promptly
+        // rather than stalling behind negative video token debt (~40ms at 2 Mbps).
+        std::thread::sleep(Duration::from_millis(2));
+        let sent_at = Instant::now();
+        tx.publish_video_frame(vec![vec![1; 1000]], true).unwrap();
+        let emitted_at = vid_rx.recv_timeout(Duration::from_millis(25)).unwrap();
+        let delay = emitted_at.saturating_duration_since(sent_at);
+        assert!(delay < Duration::from_millis(15), "video stalled behind realtime: {delay:?}");
     }
 }

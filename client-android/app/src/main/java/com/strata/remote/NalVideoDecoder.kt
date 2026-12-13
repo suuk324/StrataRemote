@@ -236,7 +236,7 @@ internal data class PendingVideoFrame(
     val height: Int,
 )
 
-internal class PendingVideoFrameQueue(private val maxCapacity: Int = 6) {
+internal class PendingVideoFrameQueue(private val maxCapacity: Int = 2) {
     private val queue = ArrayDeque<PendingVideoFrame>(maxCapacity)
     private val lock = Any()
 
@@ -872,6 +872,7 @@ class LowLatencyVideoDecoder(
         colorMask: Int,
         isHdr10: Boolean,
         minimal: Boolean,
+        includeOperatingRate: Boolean = true,
     ): MediaFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
         for ((key, bytes) in VideoFormatUtils.buildCsdEntries(config)) {
             setByteBuffer(key, ByteBuffer.wrap(bytes))
@@ -894,9 +895,12 @@ class LowLatencyVideoDecoder(
                 if (fullRange) MediaFormat.COLOR_RANGE_FULL else MediaFormat.COLOR_RANGE_LIMITED,
             )
             // Vendor low-latency hints wrapped safely for cross-SoC stability.
-            runCatching { setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt()) }
+            if (includeOperatingRate) {
+                runCatching { setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt()) }
+            }
             runCatching { setInteger("vendor.qti-ext-dec-low-latency.enable", 1) }
             runCatching { setInteger("vendor.rtc-ext-dec-low-latency.enable", 1) }
+            runCatching { setInteger("vendor.mtk.ext.dec.lowlatency.enable", 1) }
         }
     }
 
@@ -935,7 +939,16 @@ class LowLatencyVideoDecoder(
         val preferredName = VideoDecoderCapabilities.findPreferredDecoder(mime, isHdr10)
             ?: if (isHdr10) VideoDecoderCapabilities.findPreferredDecoder(mime, false) else null
 
-        val primaryFormat = buildFormat(mime, config, width, height, colorMask, isHdr10, minimal = false)
+        val primaryFormat = buildFormat(
+            mime,
+            config,
+            width,
+            height,
+            colorMask,
+            isHdr10,
+            minimal = false,
+            includeOperatingRate = true,
+        )
         val startedPrimary = if (preferredName != null) {
             tryStartDecoder({ MediaCodec.createByCodecName(preferredName) }, targetSurface, primaryFormat)
         } else {
@@ -943,8 +956,36 @@ class LowLatencyVideoDecoder(
         }
         if (startedPrimary) return true
 
+        // Retry without KEY_OPERATING_RATE first so KEY_LOW_LATENCY, KEY_PRIORITY,
+        // color info and vendor low-latency keys are preserved on SoCs rejecting Short.MAX_VALUE.
+        val noOpRateFormat = buildFormat(
+            mime,
+            config,
+            width,
+            height,
+            colorMask,
+            isHdr10,
+            minimal = false,
+            includeOperatingRate = false,
+        )
+        val startedNoOpRate = if (preferredName != null) {
+            tryStartDecoder({ MediaCodec.createByCodecName(preferredName) }, targetSurface, noOpRateFormat)
+        } else {
+            tryStartDecoder({ MediaCodec.createDecoderByType(mime) }, targetSurface, noOpRateFormat)
+        }
+        if (startedNoOpRate) return true
+
         // Retry with clean minimal MediaFormat (no vendor keys / KEY_OPERATING_RATE).
-        val minimalFormat = buildFormat(mime, config, width, height, colorMask, isHdr10, minimal = true)
+        val minimalFormat = buildFormat(
+            mime,
+            config,
+            width,
+            height,
+            colorMask,
+            isHdr10,
+            minimal = true,
+            includeOperatingRate = false,
+        )
         return tryStartDecoder({ MediaCodec.createDecoderByType(mime) }, targetSurface, minimalFormat)
     }
 
@@ -985,7 +1026,7 @@ class LowLatencyVideoDecoder(
     }
 
     companion object {
-        private const val MAX_PENDING_FRAMES = 6
+        private const val MAX_PENDING_FRAMES = 2
         private const val STALL_WATCH_INTERVAL_MS = 450L
         private const val YUV444_SILENT_DROP_TIMEOUT_MS = 1800L
     }
@@ -1021,15 +1062,16 @@ object RenderedVideoViewport {
         zoom: Float,
         panX: Float,
         panY: Float,
+        keyboardShiftPx: Float = 0f,
     ): FloatArray {
         val base = computeBaseRect(viewW, viewH, videoW, videoH, mode)
         val cx = viewW * 0.5f
         val cy = viewH * 0.5f
         val z = zoom.coerceIn(1f, 5f)
         val left = (base[0] - cx) * z + cx + panX
-        val top = (base[1] - cy) * z + cy + panY
+        val top = (base[1] - cy) * z + cy + panY - keyboardShiftPx
         val right = (base[2] - cx) * z + cx + panX
-        val bottom = (base[3] - cy) * z + cy + panY
+        val bottom = (base[3] - cy) * z + cy + panY - keyboardShiftPx
         return floatArrayOf(left, top, right, bottom)
     }
 
@@ -1042,9 +1084,10 @@ object RenderedVideoViewport {
         zoom: Float,
         panX: Float,
         panY: Float,
+        keyboardShiftPx: Float = 0f,
     ): FloatArray {
         if (viewW <= 0f || viewH <= 0f) return floatArrayOf(0f, 0f, 1f, 1f)
-        val px = computeRenderedRect(viewW, viewH, videoW, videoH, mode, zoom, panX, panY)
+        val px = computeRenderedRect(viewW, viewH, videoW, videoH, mode, zoom, panX, panY, keyboardShiftPx)
         return floatArrayOf(px[0] / viewW, px[1] / viewH, px[2] / viewW, px[3] / viewH)
     }
 
@@ -1058,6 +1101,7 @@ object RenderedVideoViewport {
         panX: Float,
         panY: Float,
         outMatrix: Matrix = Matrix(),
+        keyboardShiftPx: Float = 0f,
     ): Matrix {
         outMatrix.reset()
         if (viewW <= 0f || viewH <= 0f) return outMatrix
@@ -1070,7 +1114,7 @@ object RenderedVideoViewport {
         val cx = viewW * 0.5f
         val cy = viewH * 0.5f
         outMatrix.setScale(sx, sy, cx, cy)
-        outMatrix.postTranslate(panX, panY)
+        outMatrix.postTranslate(panX, panY - keyboardShiftPx)
         return outMatrix
     }
 }

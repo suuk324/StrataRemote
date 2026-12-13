@@ -1,7 +1,10 @@
 pub mod cursor;
 mod windows_capture;
-pub use windows_capture::{capture_window_exists, enumerate_capture_windows, supports_window_capture};
-use windows_capture::{describe_window, window_handle, window_rect};
+pub use windows_capture::{
+    capture_window_exists, current_window_rect_with_size, enumerate_capture_windows,
+    supports_window_capture,
+};
+use windows_capture::{describe_window, window_handle};
 pub use cursor::{CursorShapeData, CursorStateUpdate};
 
 use std::sync::{Arc, Condvar, Mutex, Once};
@@ -668,10 +671,7 @@ impl ScreenCapturer {
     }
 
     pub fn current_window_rect(&self, hwnd: u64) -> Option<RECT> {
-        let mut rect = window_rect(window_handle(hwnd)?)?;
-        rect.right = rect.left + self.target.info.width as i32;
-        rect.bottom = rect.top + self.target.info.height as i32;
-        Some(rect)
+        current_window_rect_with_size(hwnd, self.target.info.width, self.target.info.height)
     }
 
     /// True native physical monitor dimensions (independent of encoder downscale).

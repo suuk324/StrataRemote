@@ -1,7 +1,7 @@
 package com.strata.remote
 
-import com.strata.remote.ui.components.VirtualControlPresets
-import com.strata.remote.ui.components.VirtualControlType
+import com.strata.remote.VirtualControlKind
+import com.strata.remote.VirtualControlPresets
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -160,13 +160,13 @@ class V5ClientEngineTest {
 
     @Test
     fun virtualControlPresetsRoundtripAndClampBounds() {
-        val fps = VirtualControlPresets.builtIns.first { it.id == "fps" }
+        val fps = VirtualControlPresets.builtIns.first { it.id == "fps-default" }
         val json = VirtualControlPresets.toJson(fps)
         val restored = VirtualControlPresets.fromJson(json)
         assertNotNull(restored)
         assertEquals(fps.name, restored!!.name)
         assertEquals(fps.items.size, restored.items.size)
-        assertEquals(VirtualControlType.WASD_JOYSTICK, restored.items.first().type)
+        assertEquals(VirtualControlKind.wasdJoystick, restored.items.first().kind)
     }
 
     @Test
@@ -183,7 +183,8 @@ class V5ClientEngineTest {
         val center = TouchCoordinateMath.screenToNormalized(
             500f, 250f, 1000f, 500f, 1000, 1000, AspectScaleMode.FIT, 1f, 0f, 0f,
         )
-        assertTrue(center.first in 32766..32769)
+        assertNotNull(center)
+        assertTrue(center!!.first in 32766..32769)
         assertTrue(center.second in 32766..32769)
     }
 

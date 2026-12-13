@@ -232,6 +232,30 @@ struct DesktopCoordinateMapper {
         )
     }
 
+    /// Maps a view-space point strictly inside `renderedRectNormalized`, returning `nil` if in black bars.
+    static func mapStrictViewPoint(
+        _ point: CGPoint,
+        in viewSize: CGSize,
+        renderedRectNormalized: CGRect
+    ) -> (UInt16, UInt16)? {
+        guard viewSize.width > 0, viewSize.height > 0,
+              renderedRectNormalized.width > 0, renderedRectNormalized.height > 0 else {
+            return nil
+        }
+        let normalized = CGPoint(x: point.x / viewSize.width, y: point.y / viewSize.height)
+        guard renderedRectNormalized.contains(normalized) else { return nil }
+        return mapViewPoint(point, in: viewSize, renderedRectNormalized: renderedRectNormalized)
+    }
+
+    /// Resolves a direct-touch two-finger right-click only when the centroid lies inside the video viewport.
+    static func resolveDirectTouchTwoFingerTap(
+        centroid: CGPoint,
+        in viewSize: CGSize,
+        renderedRectNormalized: CGRect
+    ) -> (UInt16, UInt16)? {
+        mapStrictViewPoint(centroid, in: viewSize, renderedRectNormalized: renderedRectNormalized)
+    }
+
     /// Stabilizes rapid double-taps within 220ms and 18pt so Windows folders/icons open reliably on touchscreens.
     mutating func mapTapWithDoubleTapLock(
         _ point: CGPoint,
@@ -271,5 +295,62 @@ enum ApplePencilMath {
             Int8(max(-90, min(90, tx))),
             Int8(max(-90, min(90, ty)))
         )
+    }
+}
+
+/// Deterministic keyboard-avoidance anchor selection and vertical viewport shift math.
+enum KeyboardAvoidanceMath {
+    static func selectAnchorNormY(
+        isTouchMode: Bool,
+        lastTouchAnchorNormY: CGFloat?,
+        cursorNormY: CGFloat,
+        cursorMovedRecently: Bool
+    ) -> CGFloat {
+        let clampedCursor = max(0, min(1, cursorNormY))
+        if isTouchMode {
+            if let touchY = lastTouchAnchorNormY {
+                return max(0, min(1, touchY))
+            }
+            return clampedCursor
+        }
+        if cursorMovedRecently || lastTouchAnchorNormY == nil {
+            return clampedCursor
+        }
+        return max(0, min(1, lastTouchAnchorNormY ?? clampedCursor))
+    }
+
+    static func computeTotalObstructionHeight(
+        systemKeyboardHeight: CGFloat,
+        shortcutOrPreviewHeight: CGFloat,
+        accessoryPadding: CGFloat = 0
+    ) -> CGFloat {
+        let kb = max(0, systemKeyboardHeight)
+        let bar = max(0, shortcutOrPreviewHeight)
+        guard kb > 0 || bar > 0 else { return 0 }
+        return kb + bar + max(0, accessoryPadding)
+    }
+
+    static func computeShiftNdcY(
+        viewHeight: CGFloat,
+        renderedRectNormalized: CGRect,
+        renderedKeyboardShiftNdcY: Float,
+        anchorNormY: CGFloat,
+        obstructionHeight: CGFloat,
+        manualOffsetPt: CGFloat = 0
+    ) -> Float {
+        guard viewHeight > 1, obstructionHeight > 1, renderedRectNormalized.height > 0.01 else {
+            return 0
+        }
+        let clampedAnchor = max(0, min(1, anchorNormY))
+        let unshiftedMinY = renderedRectNormalized.minY + CGFloat(renderedKeyboardShiftNdcY) * 0.5
+        let rectHeightPx = renderedRectNormalized.height * viewHeight
+        let unshiftedAnchorY = (unshiftedMinY + renderedRectNormalized.height * clampedAnchor) * viewHeight
+        let unshiftedBottomY = (unshiftedMinY + renderedRectNormalized.height) * viewHeight
+        let visibleBottom = max(0, viewHeight - obstructionHeight)
+
+        let autoShiftPx = unshiftedAnchorY >= visibleBottom ? (unshiftedAnchorY - visibleBottom + 16) : 0
+        let maxShiftPx = max(0, min(unshiftedBottomY - max(24, visibleBottom * 0.25), rectHeightPx * 0.85))
+        let totalShiftPx = max(0, min(maxShiftPx, autoShiftPx + manualOffsetPt))
+        return Float((totalShiftPx * 2.0) / viewHeight)
     }
 }

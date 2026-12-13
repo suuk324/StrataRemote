@@ -42,6 +42,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -116,6 +117,8 @@ data class SessionUiSnapshot(
     val fileListLoading: Boolean = false,
     val fileError: String? = null,
     val activeTransfer: FileTransferProgress? = null,
+    val downloadQueueCount: Int = 0,
+    val transferHistory: List<FileTransferHistoryItem> = emptyList(),
     // Remote terminal
     val terminalState: TerminalUiState = TerminalUiState.IDLE,
     val terminalShell: String = "cmd",
@@ -134,6 +137,7 @@ class StrataSessionManager(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val prefsStore = SecurePrefsStore(appContext)
+    val virtualProfileStore = VirtualProfileStore(prefsStore)
     private val clipboardManager = appContext.getSystemService(ClipboardManager::class.java)
 
     private val _settings = MutableStateFlow(prefsStore.load())
@@ -192,6 +196,15 @@ class StrataSessionManager(context: Context) {
     private val _videoTransform = MutableStateFlow(Triple(1f, 0f, 0f))
     val videoTransform: StateFlow<Triple<Float, Float, Float>> = _videoTransform.asStateFlow()
 
+    private val _keyboardShiftPx = MutableStateFlow(0f)
+    val keyboardShiftPx: StateFlow<Float> = _keyboardShiftPx.asStateFlow()
+
+    private val _routeProbeLogs = MutableStateFlow<List<String>>(emptyList())
+    val routeProbeLogs: StateFlow<List<String>> = _routeProbeLogs.asStateFlow()
+
+    private val _cachedHostApps = MutableStateFlow(prefsStore.loadAllCachedHostApps())
+    val cachedHostApps: StateFlow<Map<String, List<HostAppItem>>> = _cachedHostApps.asStateFlow()
+
     private val _assistView = MutableStateFlow(AssistCaptureService.state)
     internal val assistView: StateFlow<AssistCaptureService.AssistView> = _assistView.asStateFlow()
 
@@ -240,12 +253,20 @@ class StrataSessionManager(context: Context) {
 
     private var lanDiscovery: LanDeviceDiscovery? = null
     private var networkMonitor: NetworkMonitor? = null
-    private var activeTextureViewRef: WeakReference<StreamTextureView>? = null
+    private var activeSurfaceViewRef: WeakReference<StreamSurfaceView>? = null
     private var activeInputViewRef: WeakReference<View>? = null
+    private var activeGameOverlayRef: WeakReference<com.strata.remote.ui.components.MultiTouchGameOverlayView>? = null
+    private val _overlayAttachEpoch = MutableStateFlow(0)
+    val overlayAttachEpoch: StateFlow<Int> = _overlayAttachEpoch.asStateFlow()
     private var activeSurfaceRef: WeakReference<Surface>? = null
+
+    private val inputTxExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "strata-input-tx").apply { priority = Thread.MAX_PRIORITY }
+    }
 
     private val imageReassembler = ImageClipboardReassembler()
     private val downloadStates = LinkedHashMap<String, ResumablePartDownload>()
+    private val pendingDownloadQueue = ArrayDeque<FileEntryItem>()
     private val uploadStates = LinkedHashMap<String, ActiveUploadSession>()
     private var lastClipEchoText: String? = null
 
@@ -257,6 +278,9 @@ class StrataSessionManager(context: Context) {
 
     @Volatile
     private var pendingAutoMuteOnConnect = false
+
+    @Volatile
+    private var pendingQuickLaunchApp: HostAppItem? = null
 
     private var legacyWorkerThread: Thread? = null
     private val legacyStopFlag = AtomicBoolean(false)
@@ -296,11 +320,15 @@ class StrataSessionManager(context: Context) {
 
     val touchController = TouchAndPeripheralController(
         sendBinaryInput = { batch ->
-            val h = synchronized(handleLock) { rtcHandle }
-            if (h != 0L) {
-                StrataNative.nativeRtcSendInputBin(h, batch)
-            } else if (_session.value.isLegacyAndroidAssist && _session.value.legacyInputAllowed) {
-                sendLegacyInputFromBinaryBatch(batch)
+            if (!inputTxExecutor.isShutdown) {
+                inputTxExecutor.execute {
+                    val h = synchronized(handleLock) { rtcHandle }
+                    if (h != 0L) {
+                        StrataNative.nativeRtcSendInputBin(h, batch)
+                    } else if (_session.value.isLegacyAndroidAssist && _session.value.legacyInputAllowed) {
+                        sendLegacyInputFromBinaryBatch(batch)
+                    }
+                }
             }
         },
         onToggleKeyboard = { onKeyboardToggleRequested?.invoke() },
@@ -322,6 +350,9 @@ class StrataSessionManager(context: Context) {
 
     init {
         touchController.onExternalMouseChanged = { updateCursorTransform() }
+        cursorView.onCursorNormMoved = { nx, ny ->
+            touchController.onRemoteCursorNormMoved(nx, ny)
+        }
         applySettingsToEngines(_settings.value)
         restartGroupEngine()
         startLanDiscovery()
@@ -339,6 +370,7 @@ class StrataSessionManager(context: Context) {
         touchController.naturalScrolling = s.naturalScrolling
         touchController.trackpadSensitivity = s.trackpadSensitivity
         touchController.gameMouseSensitivity = s.gameMouseSensitivity
+        touchController.stylusPressureEnabled = s.stylusPressureEnabled
         videoDecoder.framePacingMode = s.framePacingMode
     }
 
@@ -658,20 +690,67 @@ class StrataSessionManager(context: Context) {
             showToast("设备当前在线，无需发送唤醒包")
             return
         }
-        if (!device.wolCapable || device.macAddr.isBlank() || device.lanIps.isEmpty()) {
-            showToast("仅支持有线网卡且曾同局域网记录 MAC 的离线桌面主机")
+        val effectiveMac = device.macAddr.ifBlank {
+            _settings.value.deviceCustomMacs[device.deviceId].orEmpty()
+        }
+        val effectiveWolCapable = device.wolCapable || effectiveMac.isNotBlank()
+        if (!effectiveWolCapable || effectiveMac.isBlank() || device.lanIps.isEmpty()) {
+            showToast("需要有线网卡 MAC 地址与同局域网记录的 IP，请在设备详情中录入 MAC 后重试")
             return
         }
         scope.launch {
-            val ok = WolMagicPacket.sendMagicPacket(device.macAddr, device.lanIps)
-            showToast(if (ok) "已发送局域网唤醒信号至 ${device.hostName}" else "发送唤醒包失败")
+            val ok = WolMagicPacket.sendMagicPacket(effectiveMac, device.lanIps)
+            showToast(if (ok) "已发送局域网唤醒信号至 ${effectiveDeviceName(device)}" else "发送唤醒包失败")
         }
+    }
+
+    fun effectiveDeviceName(device: MergedDeviceView): String {
+        val alias = _settings.value.deviceAliases[device.deviceId]?.trim().orEmpty()
+        return alias.ifEmpty { device.hostName.ifEmpty { device.deviceId } }
+    }
+
+    fun effectiveDeviceMac(device: MergedDeviceView): String {
+        return device.macAddr.ifBlank {
+            _settings.value.deviceCustomMacs[device.deviceId].orEmpty()
+        }
+    }
+
+    fun setDeviceAlias(deviceId: String, alias: String) {
+        val cleaned = alias.trim()
+        updateSettings({ s ->
+            val next = s.deviceAliases.toMutableMap()
+            if (cleaned.isEmpty()) next.remove(deviceId) else next[deviceId] = cleaned
+            s.copy(deviceAliases = next)
+        })
+        showToast(if (cleaned.isEmpty()) "已恢复设备原始名称" else "已更新设备备注名称")
+    }
+
+    fun setDeviceCustomMac(deviceId: String, rawMac: String): Boolean {
+        val cleaned = rawMac.trim()
+        if (cleaned.isEmpty()) {
+            updateSettings({ s ->
+                val next = s.deviceCustomMacs.toMutableMap()
+                next.remove(deviceId)
+                s.copy(deviceCustomMacs = next)
+            })
+            showToast("已清除手动录入的网卡 MAC")
+            return true
+        }
+        val normalized = MacAddressValidator.normalizeOrNull(cleaned) ?: return false
+        updateSettings({ s ->
+            val next = s.deviceCustomMacs.toMutableMap()
+            next[deviceId] = normalized
+            s.copy(deviceCustomMacs = next)
+        })
+        showToast("已保存网卡 MAC：$normalized")
+        return true
     }
 
     fun runDiagnostics() {
         if (_diagRunning.value) return
         _diagRunning.value = true
-        val turnJson = _settings.value.customTurn.toTurnJson()
+        val cur = _settings.value
+        val turnJson = cur.customTurn.toTurnJson(cur.cloudflareTurn)
         val gh = synchronized(handleLock) { groupHandle }
         val ok = if (gh != 0L) {
             StrataNative.nativeGroupDiagnoseNetwork(gh, turnJson)
@@ -689,6 +768,11 @@ class StrataSessionManager(context: Context) {
         headless: Boolean = false,
         pin: String? = null,
     ) = connectDevice(device, headless, pin)
+
+    fun connectAndLaunchApp(device: MergedDeviceView, app: HostAppItem) {
+        connectGroupDevice(device, headless = false)
+        pendingQuickLaunchApp = app
+    }
 
     fun connectDevice(
         device: MergedDeviceView,
@@ -757,12 +841,13 @@ class StrataSessionManager(context: Context) {
                 )
             }
             curSettings.customTurn.toTurnNodeJson()?.let { put("custom_turn", it) }
+            curSettings.cloudflareTurn.toTurnNodeJson()?.let { put("cloudflare_turn", it) }
         }.toString()
         pendingAutoMuteOnConnect = !headless && curSettings.autoMuteHost
 
         prepareNewSessionUi(
             target = ActiveConnectionTarget.GroupDevice(device, headless, cleanPin),
-            peerName = device.hostName.ifEmpty { device.deviceId },
+            peerName = effectiveDeviceName(device),
             initialPhase = if (mode == "lan" || mode == "usb") ConnectionPhase.CONNECTING_LAN else ConnectionPhase.CONNECTING_P2P,
             initialYuv444 = use444,
         )
@@ -835,6 +920,7 @@ class StrataSessionManager(context: Context) {
             put("ed25519_seed_b64", curSettings.ed25519SeedB64)
             put("codec", if (highQuality && _session.value.supportsHevc) "hevc" else "h264")
             curSettings.customTurn.toTurnNodeJson()?.let { put("custom_turn", it) }
+            curSettings.cloudflareTurn.toTurnNodeJson()?.let { put("cloudflare_turn", it) }
         }.toString()
         pendingAutoMuteOnConnect = curSettings.autoMuteHost
 
@@ -892,6 +978,7 @@ class StrataSessionManager(context: Context) {
                 )
             }
             curSettings.customTurn.toTurnNodeJson()?.let { put("custom_turn", it) }
+            curSettings.cloudflareTurn.toTurnNodeJson()?.let { put("cloudflare_turn", it) }
         }.toString()
         pendingAutoMuteOnConnect = curSettings.autoMuteHost
 
@@ -1012,6 +1099,7 @@ class StrataSessionManager(context: Context) {
             put("ed25519_seed_b64", curSettings.ed25519SeedB64)
             put("codec", if (_session.value.supportsHevc) "hevc" else "h264")
             curSettings.customTurn.toTurnNodeJson()?.let { put("custom_turn", it) }
+            curSettings.cloudflareTurn.toTurnNodeJson()?.let { put("cloudflare_turn", it) }
         }.toString()
         pendingAutoMuteOnConnect = !headless && curSettings.autoMuteHost
 
@@ -1178,6 +1266,11 @@ class StrataSessionManager(context: Context) {
         audioPlayer = if (isHeadless) null else PcmViewerAudio(48_000, 2)
         cursorView.clear()
         touchController.resetZoomAndPan()
+        _keyboardShiftPx.value = 0f
+        touchController.keyboardShiftPx = 0f
+        synchronized(downloadStates) { pendingDownloadQueue.clear() }
+        val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        _routeProbeLogs.value = listOf("[$stamp] v5 引擎启动：等待连接 $peerName ($initialPhase)")
         remoteTakenOverReason = null
         activeOpenTermId = null
         _streamStats.value = StreamStatsSnapshot()
@@ -1390,6 +1483,7 @@ class StrataSessionManager(context: Context) {
         _micLevel.value = 0f
         cursorView.clear()
         synchronized(downloadStates) {
+            pendingDownloadQueue.clear()
             downloadStates.values.forEach {
                 if (keepPartFiles) it.closeQuietly() else it.abortAndDelete()
             }
@@ -1399,6 +1493,9 @@ class StrataSessionManager(context: Context) {
             uploadStates.values.forEach { it.job?.cancel() }
             uploadStates.clear()
         }
+        pendingQuickLaunchApp = null
+        _keyboardShiftPx.value = 0f
+        touchController.keyboardShiftPx = 0f
     }
 
     // Unified Control Truth Source (`!viewOnly && hostAllowInputControl && isForegroundActive && !inPipMode && phase == CONNECTED`)
@@ -1432,6 +1529,14 @@ class StrataSessionManager(context: Context) {
         mainHandler.post { syncPointerCapture() }
     }
 
+    fun registerGameOverlayView(view: com.strata.remote.ui.components.MultiTouchGameOverlayView?) {
+        activeGameOverlayRef = view?.let { WeakReference(it) }
+        _overlayAttachEpoch.value = _overlayAttachEpoch.value + 1
+    }
+
+    fun getGameOverlayView(): com.strata.remote.ui.components.MultiTouchGameOverlayView? =
+        activeGameOverlayRef?.get()
+
     fun setOverlaysOpen(open: Boolean) {
         if (touchController.overlaysOpen != open) {
             touchController.overlaysOpen = open
@@ -1448,6 +1553,14 @@ class StrataSessionManager(context: Context) {
     }
 
     fun releaseAllInputs() {
+        val overlay = activeGameOverlayRef?.get()
+        if (overlay != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                overlay.releaseAllActiveTouches()
+            } else {
+                mainHandler.post { overlay.releaseAllActiveTouches() }
+            }
+        }
         touchController.releaseAllInputs()
     }
 
@@ -1540,8 +1653,8 @@ class StrataSessionManager(context: Context) {
 
     // Video Surface & Lossless Screenshot
 
-    fun attachVideoTextureView(view: StreamTextureView?) {
-        activeTextureViewRef = view?.let { WeakReference(it) }
+    fun attachVideoSurfaceView(view: StreamSurfaceView?) {
+        activeSurfaceViewRef = view?.let { WeakReference(it) }
     }
 
     fun attachVideoSurface(surface: Surface) {
@@ -1555,34 +1668,40 @@ class StrataSessionManager(context: Context) {
         videoDecoder.detachSurface()
     }
 
+    fun updateKeyboardShiftPx(shiftPx: Float) {
+        val clamped = shiftPx.coerceAtLeast(0f)
+        if (_keyboardShiftPx.value != clamped) {
+            _keyboardShiftPx.value = clamped
+        }
+        touchController.keyboardShiftPx = clamped
+        updateCursorTransform()
+    }
+
     fun captureLosslessScreenshot(onResult: (Result<String>) -> Unit) {
         mainHandler.post {
-            val textureView = activeTextureViewRef?.get()
-            val directBitmap = textureView?.captureNativeBitmap()
-            if (directBitmap != null) {
-                saveScreenshotBitmapAsync(directBitmap, onResult)
-                return@post
-            }
-            val surface = activeSurfaceRef?.get()?.takeIf { it.isValid }
+            val surfaceView = activeSurfaceViewRef?.get()?.takeIf { it.holder.surface?.isValid == true }
+            val fallbackSurface = activeSurfaceRef?.get()?.takeIf { it.isValid }
             val snap = _session.value
-            val w = snap.videoWidth.coerceAtLeast(1)
-            val h = snap.videoHeight.coerceAtLeast(1)
-            if (surface != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val w = (surfaceView?.videoWidthPx ?: snap.videoWidth).coerceAtLeast(1)
+            val h = (surfaceView?.videoHeightPx ?: snap.videoHeight).coerceAtLeast(1)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (surfaceView != null || fallbackSurface != null)) {
                 val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val listener = PixelCopy.OnPixelCopyFinishedListener { copyResult ->
+                    if (copyResult == PixelCopy.SUCCESS) {
+                        saveScreenshotBitmapAsync(bmp, onResult)
+                    } else {
+                        bmp.recycle()
+                        mainHandler.post {
+                            onResult(Result.failure(IllegalStateException("PixelCopy 截图失败 ($copyResult)")))
+                        }
+                    }
+                }
                 runCatching {
-                    PixelCopy.request(
-                        surface,
-                        bmp,
-                        { copyResult ->
-                            if (copyResult == PixelCopy.SUCCESS) {
-                                saveScreenshotBitmapAsync(bmp, onResult)
-                            } else {
-                                bmp.recycle()
-                                mainHandler.post { onResult(Result.failure(IllegalStateException("PixelCopy 截图失败 ($copyResult)"))) }
-                            }
-                        },
-                        mainHandler,
-                    )
+                    if (surfaceView != null) {
+                        PixelCopy.request(surfaceView, bmp, listener, mainHandler)
+                    } else {
+                        PixelCopy.request(fallbackSurface!!, bmp, listener, mainHandler)
+                    }
                 }.onFailure { err ->
                     bmp.recycle()
                     onResult(Result.failure(err))
@@ -1661,6 +1780,8 @@ class StrataSessionManager(context: Context) {
             panOffsetX = touchController.panX,
             panOffsetY = touchController.panY,
             shouldDisplayCursor = s.touchMode.showsRemoteCursor || touchController.externalMouseActive,
+            keyboardShift = _keyboardShiftPx.value,
+            userCursorScale = s.cursorScale,
         )
     }
 
@@ -1740,6 +1861,17 @@ class StrataSessionManager(context: Context) {
             widthOverride = targetPreset.width ?: 0,
             heightOverride = targetPreset.height ?: 0,
         )
+    }
+
+    fun applyQualityPreset(preset: QualityPreset) {
+        updateSettings({ it.copy(qualityPreset = preset) })
+        _session.update {
+            it.copy(
+                activePresetId = preset.id,
+                bitrateKbps = preset.defaultBitrateKbps,
+            )
+        }
+        sendQualityUpdate(widthOverride = preset.width, heightOverride = preset.height)
     }
 
     fun updateVideoQuality(
@@ -1988,9 +2120,51 @@ class StrataSessionManager(context: Context) {
         val hasOngoing = synchronized(downloadStates) { downloadStates.isNotEmpty() } ||
             synchronized(uploadStates) { uploadStates.isNotEmpty() }
         if (hasOngoing) {
-            showToast("已有传输任务正在进行，请等待完成或先取消")
+            synchronized(downloadStates) {
+                if (pendingDownloadQueue.none { it.path == entry.path }) {
+                    pendingDownloadQueue.addLast(entry)
+                }
+            }
+            _session.update { it.copy(downloadQueueCount = synchronized(downloadStates) { pendingDownloadQueue.size }) }
+            showToast("已加入下载队列：${entry.name}")
             return
         }
+        startSingleDownload(entry)
+    }
+
+    fun enqueueRemoteDownloads(entries: List<FileEntryItem>) {
+        val files = entries.filter { !it.isDir }
+        if (files.isEmpty()) return
+        val hasOngoing = synchronized(downloadStates) { downloadStates.isNotEmpty() } ||
+            synchronized(uploadStates) { uploadStates.isNotEmpty() }
+        if (hasOngoing) {
+            synchronized(downloadStates) {
+                files.forEach { entry ->
+                    if (pendingDownloadQueue.none { it.path == entry.path }) {
+                        pendingDownloadQueue.addLast(entry)
+                    }
+                }
+            }
+            val qCount = synchronized(downloadStates) { pendingDownloadQueue.size }
+            _session.update { it.copy(downloadQueueCount = qCount) }
+            showToast("已将 ${files.size} 个文件加入下载队列")
+            return
+        }
+        val first = files.first()
+        if (files.size > 1) {
+            synchronized(downloadStates) {
+                files.drop(1).forEach { entry ->
+                    if (pendingDownloadQueue.none { it.path == entry.path }) {
+                        pendingDownloadQueue.addLast(entry)
+                    }
+                }
+            }
+        }
+        _session.update { it.copy(downloadQueueCount = synchronized(downloadStates) { pendingDownloadQueue.size }) }
+        startSingleDownload(first)
+    }
+
+    private fun startSingleDownload(entry: FileEntryItem) {
         val tid = UUID.randomUUID().toString().replace("-", "").take(12)
         val safeName = FilePathGuard.sanitizeFileName(entry.name)
         val targetDir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: appContext.filesDir
@@ -2004,6 +2178,7 @@ class StrataSessionManager(context: Context) {
             totalBytes = entry.sizeBytes.coerceAtLeast(0L),
         ) ?: run {
             showToast("无法创建本地下载文件")
+            pumpNextQueuedDownload()
             return
         }
 
@@ -2020,12 +2195,28 @@ class StrataSessionManager(context: Context) {
                     totalBytes = entry.sizeBytes.coerceAtLeast(0L),
                     savedLocalPath = dl.targetFile.absolutePath,
                 ),
+                downloadQueueCount = synchronized(downloadStates) { pendingDownloadQueue.size },
             )
         }
         if (dl.receivedBytes > 0L) {
             showToast("检测到断点缓存，从 ${FilePathGuard.formatBytes(dl.receivedBytes)} 处继续下载")
         }
         sendControl(dl.buildDownloadReqJson(tid), stream = StrataProtocolConstants.STREAM_BULK)
+    }
+
+    private fun pumpNextQueuedDownload() {
+        val next = synchronized(downloadStates) {
+            if (downloadStates.isNotEmpty() || synchronized(uploadStates) { uploadStates.isNotEmpty() }) {
+                null
+            } else {
+                pendingDownloadQueue.removeFirstOrNull()
+            }
+        }
+        val remaining = synchronized(downloadStates) { pendingDownloadQueue.size }
+        _session.update { it.copy(downloadQueueCount = remaining) }
+        if (next != null) {
+            startSingleDownload(next)
+        }
     }
 
     fun uploadUriToRemote(uri: Uri) {
@@ -2085,6 +2276,7 @@ class StrataSessionManager(context: Context) {
 
     fun cancelActiveTransfer() {
         synchronized(downloadStates) {
+            pendingDownloadQueue.clear()
             val entries = downloadStates.entries.toList()
             downloadStates.clear()
             for ((tid, dl) in entries) {
@@ -2101,7 +2293,7 @@ class StrataSessionManager(context: Context) {
                 cancelTransferOnHost(tid)
             }
         }
-        _session.update { it.copy(activeTransfer = null) }
+        _session.update { it.copy(activeTransfer = null, downloadQueueCount = 0) }
     }
 
     private fun startOrResumeUploadJob(session: ActiveUploadSession) {
@@ -2336,6 +2528,7 @@ class StrataSessionManager(context: Context) {
     }
 
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
+        if (!_settings.value.autoSyncClipboard) return@OnPrimaryClipChangedListener
         val clip = clipboardManager?.primaryClip ?: return@OnPrimaryClipChangedListener
         val item = if (clip.itemCount > 0) clip.getItemAt(0) else return@OnPrimaryClipChangedListener
         val uri = item.uri
@@ -2416,6 +2609,9 @@ class StrataSessionManager(context: Context) {
                 }
                 recomputeCanControl()
 
+                if (nextRoute.isNotEmpty() || st.detail.isNotEmpty()) {
+                    appendRouteProbeLog("${st.phase.name} ${nextRoute.ifEmpty { st.route }} ${st.detail}".trim())
+                }
                 if (st.phase == ConnectionPhase.CONNECTED) {
                     val reconnected = wasReconnecting
                     wasReconnecting = false
@@ -2430,7 +2626,13 @@ class StrataSessionManager(context: Context) {
                     }
                     if (!st.isHeadless) {
                         requestSourcesAndApps()
-                        pullClipboardFromHost()
+                        if (_settings.value.autoSyncClipboard) {
+                            pullClipboardFromHost()
+                        }
+                        pendingQuickLaunchApp?.let { app ->
+                            pendingQuickLaunchApp = null
+                            launchHostApp(app)
+                        }
                         if (pendingAutoMuteOnConnect) {
                             pendingAutoMuteOnConnect = false
                             sendControl(JSONObject().put("type", "host_mute").put("mute", true))
@@ -2456,6 +2658,9 @@ class StrataSessionManager(context: Context) {
                 if (telRoute.isNotEmpty()) {
                     val curRoute = _session.value.routeLabel
                     if (curRoute.isEmpty() || !telRouteRaw.equals("wan", ignoreCase = true)) {
+                        if (curRoute != telRoute) {
+                            appendRouteProbeLog("通道更新：$telRoute (${tel.rttMs} ms, loss ${"%.1f".format(tel.lossPct)}%)")
+                        }
                         _session.update { snap ->
                             if (snap.routeLabel == telRoute) snap else snap.copy(routeLabel = telRoute)
                         }
@@ -2596,15 +2801,24 @@ class StrataSessionManager(context: Context) {
                 val apps = mutableListOf<HostAppItem>()
                 for (i in 0 until arr.length()) {
                     val a = arr.optJSONObject(i) ?: continue
+                    val icon = a.optString("icon_png_b64", "")
+                        .ifEmpty { a.optString("icon_b64", "") }
+                        .ifEmpty { null }
                     apps.add(
                         HostAppItem(
                             id = a.optString("id", "$i"),
                             name = a.optString("name", "应用"),
                             path = a.optString("path", ""),
+                            iconPngB64 = icon,
                         ),
                     )
                 }
                 _session.update { it.copy(hostApps = apps) }
+                val activeDeviceId = (_session.value.target as? ActiveConnectionTarget.GroupDevice)?.device?.deviceId
+                if (!activeDeviceId.isNullOrBlank() && apps.isNotEmpty()) {
+                    prefsStore.saveCachedHostApps(activeDeviceId, apps)
+                    _cachedHostApps.update { it + (activeDeviceId to apps) }
+                }
             }
             "privacy" -> _session.update { it.copy(privacyMode = obj.optString("mode", "off")) }
             "host_mute" -> _session.update {
@@ -2768,6 +2982,16 @@ class StrataSessionManager(context: Context) {
                 val dl = synchronized(downloadStates) { downloadStates.remove(tid) }
                 if (dl != null) {
                     val (published, publishResult) = dl.finishAndPublish(ok, expectedSha)
+                    val finalErr = err ?: if (!published) (publishResult ?: "文件下载失败") else null
+                    val historyItem = FileTransferHistoryItem(
+                        id = tid,
+                        name = dl.fileName,
+                        isUpload = false,
+                        totalBytes = dl.receivedBytes,
+                        completed = published,
+                        savedLocalPath = if (published) publishResult else null,
+                        error = finalErr,
+                    )
                     _session.update { snap ->
                         snap.copy(
                             activeTransfer = FileTransferProgress(
@@ -2777,26 +3001,38 @@ class StrataSessionManager(context: Context) {
                                 doneBytes = dl.receivedBytes,
                                 totalBytes = dl.receivedBytes,
                                 completed = published,
-                                error = err ?: if (!published) (publishResult ?: "文件下载失败") else null,
+                                error = finalErr,
                                 savedLocalPath = if (published) publishResult else null,
                             ),
+                            transferHistory = (listOf(historyItem) + snap.transferHistory).take(30),
                         )
                     }
+                    pumpNextQueuedDownload()
                 } else {
                     val up = synchronized(uploadStates) { uploadStates.remove(tid) }
                     up?.job?.cancel()
                     _session.update { snap ->
                         if (snap.activeTransfer?.id == tid) {
+                            val historyItem = FileTransferHistoryItem(
+                                id = tid,
+                                name = snap.activeTransfer.name,
+                                isUpload = true,
+                                totalBytes = snap.activeTransfer.totalBytes,
+                                completed = ok,
+                                error = err,
+                            )
                             snap.copy(
                                 activeTransfer = snap.activeTransfer.copy(
                                     completed = ok,
                                     error = err,
                                 ),
+                                transferHistory = (listOf(historyItem) + snap.transferHistory).take(30),
                             )
                         } else {
                             snap
                         }
                     }
+                    pumpNextQueuedDownload()
                 }
             }
             "terminal_status" -> {
@@ -2910,6 +3146,19 @@ class StrataSessionManager(context: Context) {
         _toastMessage.value = null
     }
 
+    private fun appendRouteProbeLog(entry: String) {
+        if (entry.isBlank()) return
+        val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        val line = if (entry.startsWith("[")) entry else "[$stamp] $entry"
+        _routeProbeLogs.update { cur ->
+            if (cur.lastOrNull()?.substringAfter("] ") == line.substringAfter("] ")) {
+                cur
+            } else {
+                (cur + line).takeLast(40)
+            }
+        }
+    }
+
     fun shutdown() {
         assistPollJob?.cancel()
         workerTestTimeoutJob?.cancel()
@@ -2917,6 +3166,7 @@ class StrataSessionManager(context: Context) {
         networkMonitor?.stop()
         lanDiscovery?.close()
         videoDecoder.release()
+        runCatching { inputTxExecutor.shutdownNow() }
         val gh = synchronized(handleLock) {
             val prev = groupHandle
             groupHandle = 0L

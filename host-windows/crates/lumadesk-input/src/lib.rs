@@ -159,6 +159,14 @@ impl InputInjector {
         self.display_rect = rect;
     }
 
+    /// Returns whether any key, mouse button, touch contact, or pen is currently held down.
+    pub fn has_active_inputs(&self) -> bool {
+        !self.held_keys.is_empty()
+            || !self.held_buttons.is_empty()
+            || !self.active_touches.is_empty()
+            || self.pen_active
+    }
+
     /// Returns true once if synthetic touch/pen injection recently hit a UIPI/UAC privilege error.
     pub fn take_uipi_blocked(&mut self) -> bool {
         std::mem::replace(&mut self.uipi_blocked_flag, false)

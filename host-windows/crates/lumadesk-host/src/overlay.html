@@ -203,6 +203,20 @@
   .small-btn:hover { background: var(--surface-active); }
   .small-btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
   .list-scroll { max-height: 200px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+  .toast-pill {
+    pointer-events: none;
+    margin-top: 8px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    background: var(--glass-card);
+    backdrop-filter: blur(22px) saturate(1.4);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow);
+    font-size: 12px;
+    color: var(--text);
+    display: none;
+  }
+  .toast-pill.show { display: inline-flex; align-items: center; gap: 6px; }
 </style>
 </head>
 <body>
@@ -227,6 +241,8 @@
     <button class="btn icon" title="收起控制条" onclick="hideBar()">⌃</button>
     <button class="btn danger" onclick="disconnectSession()">断开</button>
   </div>
+
+  <div class="toast-pill" id="relMouseToast">按 Ctrl+Alt+Shift+B 或 Ctrl+Alt+Shift+Backspace 释放鼠标并呼出顶栏</div>
 
   <!-- 场景与画质面板 -->
   <div class="popover" id="popScene">
@@ -336,10 +352,15 @@
         <button class="small-btn" id="btnRelMouse" onclick="toggleRelativeMouse()">关闭</button>
       </div>
       <div class="toggle-row">
-        <span>紧急释放快捷键</span>
-        <span style="font-size:11px;color:var(--text-muted)">Ctrl+Alt+Shift+Backspace</span>
+        <span>窗口截获系统热键 (Win/Alt+Tab)</span>
+        <button class="small-btn" id="btnWinSysKeys" onclick="toggleWindowedSysKeys()">关闭</button>
       </div>
     </div>
+    <div class="toggle-row" style="margin-bottom:8px;">
+      <span>解锁鼠标呼出顶栏 / 紧急释放</span>
+      <span style="font-size:11px;color:var(--text-muted)">Ctrl+Alt+Shift+B / Ctrl+Alt+Shift+Backspace</span>
+    </div>
+    <div id="relMouseHint" style="display:none;font-size:11.5px;color:var(--accent);margin-bottom:8px;padding:6px 10px;border-radius:9px;background:var(--accent-soft);">按 Ctrl+Alt+Shift+B 或 Ctrl+Alt+Shift+Backspace 释放鼠标并呼出顶栏</div>
     <div class="seg-row" style="margin-bottom:0;">
       <button class="chip" onclick="sendCtrl({type:'send_ctrl_alt_del'})">发送 Ctrl+Alt+Del</button>
       <button class="chip" onclick="sendCtrl({type:'lock'})">锁定被控电脑</button>
@@ -400,6 +421,8 @@ let openPop = null;
 let openDrawerTab = null;
 let currentRemotePath = '';
 let currentTermId = null;
+let prevRelativeMouse = false;
+let relToastTimer = null;
 
 function overlayIpcSend(msg) {
   try { window.ipc && window.ipc.postMessage(msg); } catch (_) {}
@@ -501,9 +524,31 @@ function toggleHdr10() { if (liveState) sendQuality({ hdr10: !liveState.hdr10 })
 function toggleHostMute() { if (liveState) sendCtrl({ type: 'host_mute', mute: !liveState.host_muted }); }
 function toggleMic() { if (liveState) apiPost('/api/player/mic', { enabled: !liveState.mic_enabled }); }
 function toggleLocalMute() { if (liveState) apiPost('/api/player/local-mute', { muted: !liveState.local_audio_muted }); }
-function toggleRelativeMouse() { if (liveState) apiPost('/api/player/relative-mouse', { enabled: !liveState.relative_mouse }); }
+function toggleRelativeMouse() {
+  if (!liveState) return;
+  const next = !liveState.relative_mouse;
+  if (next) showRelMouseToast();
+  apiPost('/api/player/relative-mouse', { enabled: next });
+}
+function toggleWindowedSysKeys() {
+  if (!liveState || liveState.fullscreen) return;
+  apiPost('/api/player/capture-system-keys', { enabled: !liveState.windowed_capture_system_keys });
+}
+function showRelMouseToast() {
+  const el = document.getElementById('relMouseToast');
+  if (!el) return;
+  el.classList.add('show');
+  if (relToastTimer) clearTimeout(relToastTimer);
+  relToastTimer = setTimeout(() => el.classList.remove('show'), 4000);
+}
 function toggleHud() { touchBar(); if (liveState) apiPost('/api/player/hud', { enabled: !liveState.hud_enabled }); }
 function toggleFullscreen() { touchBar(); apiPost('/api/player/fullscreen', {}); }
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'F11' && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey && !ev.repeat) {
+    ev.preventDefault();
+    toggleFullscreen();
+  }
+});
 function hideBar() { closePops(); closeDrawer(); overlayIpcSend('overlay_hide'); }
 function disconnectSession() { apiPost('/api/player/disconnect', {}); }
 
@@ -591,6 +636,7 @@ function renderState() {
     if (liveState.fps > 0) tags.push(`${Math.round(liveState.fps)}fps`);
     if (liveState.rtt_ms > 0) tags.push(`${liveState.rtt_ms.toFixed(0)}ms`);
     if (liveState.backend) tags.push(liveState.backend);
+    if (liveState.relative_mouse) tags.push('Ctrl+Alt+Shift+B 解锁鼠标');
     document.getElementById('pillMetrics').textContent = tags.join(' · ') || '已连接';
   }
 
@@ -621,7 +667,19 @@ function renderState() {
   document.getElementById('btnReturnDesktop').style.display = singleWin ? 'inline-flex' : 'none';
   document.getElementById('btnSrcFullscreen').style.display = singleWin ? 'inline-block' : 'none';
   document.getElementById('btnLocalMute').textContent = liveState.local_audio_muted ? '已静音' : '正常';
-  document.getElementById('btnRelMouse').textContent = liveState.relative_mouse ? '已开启' : '关闭';
+  const relMouse = Boolean(liveState.relative_mouse);
+  document.getElementById('btnRelMouse').textContent = relMouse ? '已开启' : '关闭';
+  const relHintEl = document.getElementById('relMouseHint');
+  if (relHintEl) relHintEl.style.display = relMouse ? 'block' : 'none';
+  if (relMouse && !prevRelativeMouse) showRelMouseToast();
+  prevRelativeMouse = relMouse;
+  const sysKeysBtn = document.getElementById('btnWinSysKeys');
+  if (sysKeysBtn) {
+    sysKeysBtn.textContent = liveState.fullscreen
+      ? '全屏自动截获'
+      : (liveState.windowed_capture_system_keys ? '已开启' : '关闭');
+    sysKeysBtn.disabled = Boolean(liveState.fullscreen);
+  }
 
   document.getElementById('scOffice').classList.toggle('on', liveState.scene_preset === 'office_444');
   document.getElementById('scGame').classList.toggle('on', liveState.scene_preset === 'game_120hz');
@@ -645,7 +703,7 @@ function renderState() {
     const windows = liveState.sources.windows || [];
     wRoot.innerHTML = windows.slice(0, 30).map(w =>
       `<div class="file-row" onclick="sendCtrl({type:'window',hwnd:'${String(w.hwnd)}'});closePops();">
-        <span>${escapeHtml(w.title || w.exe || '未命名窗口')}</span>
+        <span>${escapeHtml(w.title || w.process_name || w.exe || '未命名窗口')}</span>
         <span style="color:var(--text-muted);font-size:11px;">仅共享此窗口</span>
       </div>`
     ).join('') || '<div class="file-row"><span style="color:var(--text-muted)">未检测到可选独立窗口</span></div>';

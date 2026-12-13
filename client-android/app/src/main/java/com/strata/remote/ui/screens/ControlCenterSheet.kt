@@ -9,6 +9,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -43,7 +45,9 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -77,6 +81,8 @@ import androidx.compose.material.icons.rounded.ZoomOutMap
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -94,6 +100,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -114,10 +121,12 @@ import androidx.core.content.ContextCompat
 import com.strata.remote.AspectScaleMode
 import com.strata.remote.FramePacingMode
 import com.strata.remote.MicUplinkState
+import com.strata.remote.QualityPreset
 import com.strata.remote.ScenePreset
 import com.strata.remote.SessionUiSnapshot
 import com.strata.remote.StrataSessionManager
 import com.strata.remote.TouchControlMode
+import com.strata.remote.VirtualControlProfile
 import com.strata.remote.ui.components.StrataSettingToggleRow
 import com.strata.remote.ui.theme.LocalStrataPalette
 import kotlin.math.roundToInt
@@ -148,6 +157,7 @@ fun ControlCenterDrawer(
     showVirtualControls: Boolean,
     onToggleVirtualControls: (Boolean) -> Unit,
     virtualProfileName: String,
+    onSelectVirtualProfile: (VirtualControlProfile) -> Unit = {},
     onOpenVirtualEditor: () -> Unit,
     showVirtualMouseSilhouette: Boolean,
     onToggleVirtualMouseSilhouette: (Boolean) -> Unit,
@@ -274,7 +284,13 @@ fun ControlCenterDrawer(
                             }
                         }
 
-                        // Horizontal-scroll quick function tiles (1:1 aligned with iOS ControlCenterOverlay)
+                        // Top 7-8 Horizontal Quick Function Tiles (exact 1:1 order matching iOS ControlCenterOverlay.swift)
+                        val micLevel by manager.micLevel.collectAsState()
+                        val animatedMicRingScale by animateFloatAsState(
+                            targetValue = if (snap.micState == MicUplinkState.ACTIVE) (1f + micLevel.coerceIn(0f, 1f) * 0.55f) else 1f,
+                            animationSpec = tween(durationMillis = 85),
+                            label = "micRing",
+                        )
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -287,36 +303,6 @@ fun ControlCenterDrawer(
                                 active = false,
                                 destructive = true,
                                 onClick = onDisconnect,
-                            )
-                            QuickSquareTile(
-                                icon = if (snap.viewOnly) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                title = "仅观看",
-                                active = snap.viewOnly,
-                                onClick = {
-                                    val next = !snap.viewOnly
-                                    manager.setViewOnly(next)
-                                    manager.showToast(if (next) "已开启仅观看（防误触锁定输入）" else "已恢复远程操控")
-                                },
-                            )
-                            QuickSquareTile(
-                                icon = Icons.Rounded.PictureInPictureAlt,
-                                title = "画中画小窗",
-                                active = false,
-                                onClick = {
-                                    onClose()
-                                    if (!onEnterPip()) {
-                                        manager.showToast("当前设备暂不支持画中画小窗")
-                                    }
-                                },
-                            )
-                            QuickSquareTile(
-                                icon = Icons.Rounded.CameraAlt,
-                                title = "无损截图",
-                                active = false,
-                                onClick = {
-                                    onClose()
-                                    manager.captureLosslessScreenshot { }
-                                },
                             )
                             QuickSquareTile(
                                 icon = Icons.Rounded.ScreenRotation,
@@ -334,49 +320,88 @@ fun ControlCenterDrawer(
                                     manager.showToast(if (next) "已静音本机声音" else "已恢复远端声音")
                                 },
                             )
+                            // Bidirectional Microphone Tile with live animated input level ring
+                            val micActive = snap.micState == MicUplinkState.ACTIVE
+                            val micRequested = micActive || snap.micState == MicUplinkState.STARTING
+                            Column(
+                                modifier = Modifier
+                                    .size(width = 68.dp, height = 64.dp)
+                                    .clip(RoundedCornerShape(13.dp))
+                                    .background(if (micActive) p.brand else Color(0x24FFFFFF))
+                                    .clickable {
+                                        val granted = ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.RECORD_AUDIO,
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (!granted) {
+                                            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        } else {
+                                            manager.toggleMicUplink(true)
+                                        }
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier.size(26.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (micActive) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size((22f * animatedMicRingScale).dp)
+                                                .clip(CircleShape)
+                                                .background(Color.White.copy(alpha = 0.24f)),
+                                        )
+                                    }
+                                    Icon(
+                                        if (micRequested) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                                        contentDescription = "麦克风",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    text = snap.micState.label,
+                                    color = Color.White,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             QuickSquareTile(
-                                icon = if (snap.micState == MicUplinkState.ACTIVE) Icons.Rounded.Mic else Icons.Rounded.MicOff,
-                                title = if (snap.micState == MicUplinkState.ACTIVE) "麦克风开" else "麦克风",
-                                active = snap.micState == MicUplinkState.ACTIVE,
+                                icon = if (snap.viewOnly) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                title = "仅观看",
+                                active = snap.viewOnly,
                                 onClick = {
-                                    val granted = ContextCompat.checkSelfPermission(
-                                        context,
-                                        Manifest.permission.RECORD_AUDIO,
-                                    ) == PackageManager.PERMISSION_GRANTED
-                                    if (!granted) {
-                                        micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                    } else {
-                                        manager.toggleMicUplink(true)
+                                    val next = !snap.viewOnly
+                                    manager.setViewOnly(next)
+                                    manager.showToast(if (next) "已开启仅观看（防误触锁定输入）" else "已恢复远程操控")
+                                },
+                            )
+                            QuickSquareTile(
+                                icon = Icons.Rounded.PictureInPictureAlt,
+                                title = "小窗模式",
+                                active = false,
+                                onClick = {
+                                    onClose()
+                                    if (!onEnterPip()) {
+                                        manager.showToast("当前设备暂不支持画中画小窗")
                                     }
                                 },
                             )
                             val isFill = settings.aspectMode == AspectScaleMode.FILL
                             QuickSquareTile(
                                 icon = Icons.Rounded.AspectRatio,
-                                title = if (isFill) "适应屏幕" else "铺满全屏",
+                                title = if (isFill) "原始比例" else "画面铺满",
                                 active = isFill,
                                 onClick = {
                                     val next = if (isFill) AspectScaleMode.FIT else AspectScaleMode.FILL
                                     manager.updateSettings({ it.copy(aspectMode = next) })
-                                    manager.showToast(if (next == AspectScaleMode.FILL) "已铺满屏幕显示" else "已恢复原始比例适应屏幕")
-                                },
-                            )
-                            QuickSquareTile(
-                                icon = Icons.Rounded.Refresh,
-                                title = "恢复关键帧",
-                                active = false,
-                                onClick = {
-                                    manager.requestKeyframe(true)
-                                    manager.showToast("已请求电脑重发关键帧")
-                                },
-                            )
-                            QuickSquareTile(
-                                icon = Icons.Rounded.ZoomOutMap,
-                                title = "重置缩放",
-                                active = zoomScale > 1.02f,
-                                onClick = {
-                                    manager.touchController.resetZoomAndPan()
-                                    manager.showToast("已重置缩放至 1.0x")
+                                    manager.showToast(if (next == AspectScaleMode.FILL) "已铺满屏幕显示" else "已恢复原始比例")
                                 },
                             )
                             if (snap.capabilities.windowCapture) {
@@ -447,6 +472,12 @@ fun ControlCenterDrawer(
                                 }
                                 if (showVirtualControls) {
                                     HorizontalDivider(color = Color(0x18FFFFFF))
+                                    var presetMenuOpen by remember { mutableStateOf(false) }
+                                    val vProfiles by manager.virtualProfileStore.profilesFlow.collectAsState()
+                                    val vSelectedIdx by manager.virtualProfileStore.selectedIndexFlow.collectAsState()
+                                    val activeVProfile = vProfiles.getOrElse(
+                                        vSelectedIdx.coerceIn(0, (vProfiles.size - 1).coerceAtLeast(0)),
+                                    ) { manager.virtualProfileStore.currentProfile }
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -454,11 +485,56 @@ fun ControlCenterDrawer(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Text(
-                                            "方案：$virtualProfileName",
-                                            color = Color.White.copy(alpha = 0.78f),
-                                            fontSize = 12.sp,
-                                        )
+                                        Box {
+                                            Row(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(Color.White.copy(alpha = 0.08f))
+                                                    .clickable(enabled = canChangeHostState) { presetMenuOpen = true }
+                                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Text(
+                                                    "方案：${activeVProfile.name.ifBlank { virtualProfileName }}",
+                                                    color = Color.White.copy(alpha = 0.88f),
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                )
+                                                Icon(
+                                                    Icons.Rounded.KeyboardArrowDown,
+                                                    contentDescription = "切换键位预设",
+                                                    tint = p.cyan,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                            DropdownMenu(
+                                                expanded = presetMenuOpen,
+                                                onDismissRequest = { presetMenuOpen = false },
+                                            ) {
+                                                vProfiles.forEachIndexed { idx, preset ->
+                                                    DropdownMenuItem(
+                                                        text = {
+                                                            Row(
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                            ) {
+                                                                Text(preset.name)
+                                                                if (idx == vSelectedIdx) {
+                                                                    Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                                }
+                                                            }
+                                                        },
+                                                        onClick = {
+                                                            presetMenuOpen = false
+                                                            manager.virtualProfileStore.selectProfile(idx)
+                                                            onSelectVirtualProfile(preset)
+                                                            manager.showToast("已切换键位预设：${preset.name}")
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
                                         Text(
                                             "编辑键位 ›",
                                             color = p.cyan,
@@ -1006,6 +1082,30 @@ private fun QualitySubpage(
         }
     }
 
+    SubCard("画质预设（720p / 1080p / 2K / 4K）") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            QualityPreset.entries.forEach { preset ->
+                val selected = settings.qualityPreset == preset || snap.activePresetId == preset.id
+                Column(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (selected) p.brand else Color(0x1AFFFFFF))
+                        .clickable { manager.applyQualityPreset(preset) }
+                        .padding(horizontal = 11.dp, vertical = 7.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(preset.label, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text(preset.resolutionLabel, color = Color.White.copy(alpha = 0.72f), fontSize = 9.5.sp)
+                }
+            }
+        }
+    }
+
     SubCard("帧率上限") {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1028,12 +1128,14 @@ private fun QualitySubpage(
         }
     }
 
-    val clampedMbps = (snap.bitrateKbps / 1000f).coerceIn(2f, 50f)
-    SubCard("目标码率：${clampedMbps.roundToInt()} Mbps") {
+    val syncedMbps = (snap.bitrateKbps / 1000f).coerceIn(2f, 50f)
+    var pendingMbps by remember(syncedMbps) { mutableFloatStateOf(syncedMbps) }
+    SubCard("目标码率：${pendingMbps.roundToInt()} Mbps") {
         Slider(
-            value = clampedMbps,
-            onValueChange = { mbps ->
-                manager.updateVideoQuality(bitrateKbps = mbps.roundToInt().coerceIn(2, 50) * 1000)
+            value = pendingMbps,
+            onValueChange = { mbps -> pendingMbps = mbps },
+            onValueChangeFinished = {
+                manager.updateVideoQuality(bitrateKbps = pendingMbps.roundToInt().coerceIn(2, 50) * 1000)
             },
             valueRange = 2f..50f,
             colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = p.brand),
@@ -1405,6 +1507,25 @@ private fun PeripheralsSubpage(
             valueRange = 0.4f..3.5f,
             colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = p.brand),
         )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("鼠标指针大小", color = Color.White, fontSize = 12.5.sp)
+            Text(String.format("%.2fx", settings.cursorScale), color = p.cyan, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+        }
+        Slider(
+            value = settings.cursorScale,
+            onValueChange = { v ->
+                manager.updateSettings({ it.copy(cursorScale = v.coerceIn(0.8f, 2.4f)) })
+            },
+            valueRange = 0.8f..2.4f,
+            colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = p.brand),
+        )
+        StrataSettingToggleRow(
+            title = "手写笔压感支持",
+            subtitle = "S-Pen / 触控笔倾斜与 0..1024 级压感直传",
+            checked = settings.stylusPressureEnabled,
+            darkOverlay = true,
+            onCheckedChange = { v -> manager.updateSettings({ it.copy(stylusPressureEnabled = v) }) },
+        )
         StrataSettingToggleRow(
             title = "双指自然滚动方向",
             checked = settings.naturalScrolling,
@@ -1454,13 +1575,24 @@ private fun PeripheralsSubpage(
             Text("打开按键布局编辑器与预设库", fontSize = 12.5.sp)
         }
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(
+                    if (snap.capabilities.micUplink) p.online.copy(alpha = 0.14f) else p.warn.copy(alpha = 0.14f),
+                )
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("双向语音麦克风", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                Text("Opus 48kHz · ${snap.micState.label}", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
+                Text(
+                    if (snap.capabilities.micUplink) "电脑端虚拟麦克风就绪" else "电脑端虚拟声卡未安装或未开启",
+                    color = if (snap.capabilities.micUplink) p.online else p.warn,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text("Opus 48kHz 上行通道 · ${snap.micState.label}", color = Color.White.copy(alpha = 0.65f), fontSize = 10.5.sp)
             }
             IconButton(
                 onClick = {
@@ -1648,10 +1780,19 @@ private fun MoreSubpage(
     autoCollapseRail: Boolean,
     onToggleAutoCollapseRail: (Boolean) -> Unit,
 ) {
+    val context = LocalContext.current
     val p = LocalStrataPalette.current
     val settings by manager.settings.collectAsState()
+    val probeLogs by manager.routeProbeLogs.collectAsState()
 
-    SubCard("界面显示") {
+    SubCard("界面显示与剪贴板") {
+        StrataSettingToggleRow(
+            title = "自动双向同步剪贴板",
+            subtitle = "连接后自动拉取/推送纯文本剪贴板",
+            checked = settings.autoSyncClipboard,
+            darkOverlay = true,
+            onCheckedChange = { v -> manager.updateSettings({ it.copy(autoSyncClipboard = v) }) },
+        )
         StrataSettingToggleRow(
             title = "左上角极简传输 HUD",
             checked = showStatsOverlay,
@@ -1673,6 +1814,26 @@ private fun MoreSubpage(
     }
 
     MoreSubpageStatsCard(manager = manager, snap = snap)
+
+    OutlinedButton(
+        onClick = {
+            val text = if (probeLogs.isEmpty()) {
+                "当前线路：${snap.routeLabel.ifBlank { "未知" }} · 相位：${snap.phase.name}"
+            } else {
+                probeLogs.joinToString("\n")
+            }
+            val cm = context.getSystemService(ClipboardManager::class.java)
+            cm?.setPrimaryClip(android.content.ClipData.newPlainText("StrataRouteLogs", text))
+            manager.showToast("已复制 ${probeLogs.size.coerceAtLeast(1)} 条线路探测日志")
+        },
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.24f)),
+    ) {
+        Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = p.cyan, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(6.dp))
+        Text("复制线路探测日志 (${probeLogs.size})", color = Color.White, fontSize = 12.5.sp)
+    }
 }
 
 @Composable

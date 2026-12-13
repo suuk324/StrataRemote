@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -42,6 +44,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.ScreenShare
 import androidx.compose.material.icons.automirrored.rounded.StopScreenShare
@@ -52,8 +55,10 @@ import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.NetworkCheck
@@ -149,6 +154,7 @@ fun MainAppScaffold(
     val p = LocalStrataPalette.current
     val settings by manager.settings.collectAsState()
     val devices by manager.devices.collectAsState()
+    val cachedAppsMap by manager.cachedHostApps.collectAsState()
     val sessionSnap by manager.session.collectAsState()
     val pinPromptRequest by manager.pinPromptRequest.collectAsState()
 
@@ -287,11 +293,17 @@ fun MainAppScaffold(
                     if (activeTab == MainTab.DEVICES && detailDevice != null) {
                         DeviceDetailScreen(
                             device = detailDevice,
+                            displayName = manager.effectiveDeviceName(detailDevice),
+                            customMac = settings.deviceCustomMacs[detailDevice.deviceId].orEmpty(),
+                            quickApps = cachedAppsMap[detailDevice.deviceId].orEmpty(),
                             onBack = { detailDeviceId = null },
                             onEnterDesktop = { manager.connectGroupDevice(detailDevice, headless = false) },
                             onViewOnly = { launchViewOnly(detailDevice) },
                             onOpenTools = { manager.connectGroupDevice(detailDevice, headless = true) },
                             onWol = { manager.sendWol(detailDevice) },
+                            onSaveAlias = { alias -> manager.setDeviceAlias(detailDevice.deviceId, alias) },
+                            onSaveCustomMac = { mac -> manager.setDeviceCustomMac(detailDevice.deviceId, mac) },
+                            onLaunchQuickApp = { app -> manager.connectAndLaunchApp(detailDevice, app) },
                             onKickFromGroup = if (detailDevice.source.hasGroup) {
                                 {
                                     manager.removeGroupCard(detailDevice.deviceId)
@@ -338,11 +350,17 @@ fun MainAppScaffold(
                     if (activeTab == MainTab.DEVICES && detailDevice != null) {
                         DeviceDetailScreen(
                             device = detailDevice,
+                            displayName = manager.effectiveDeviceName(detailDevice),
+                            customMac = settings.deviceCustomMacs[detailDevice.deviceId].orEmpty(),
+                            quickApps = cachedAppsMap[detailDevice.deviceId].orEmpty(),
                             onBack = { detailDeviceId = null },
                             onEnterDesktop = { manager.connectGroupDevice(detailDevice, headless = false) },
                             onViewOnly = { launchViewOnly(detailDevice) },
                             onOpenTools = { manager.connectGroupDevice(detailDevice, headless = true) },
                             onWol = { manager.sendWol(detailDevice) },
+                            onSaveAlias = { alias -> manager.setDeviceAlias(detailDevice.deviceId, alias) },
+                            onSaveCustomMac = { mac -> manager.setDeviceCustomMac(detailDevice.deviceId, mac) },
+                            onLaunchQuickApp = { app -> manager.connectAndLaunchApp(detailDevice, app) },
                             onKickFromGroup = if (detailDevice.source.hasGroup) {
                                 {
                                     manager.removeGroupCard(detailDevice.deviceId)
@@ -597,11 +615,12 @@ private fun DevicesHomeTab(
     var searchQuery by remember { mutableStateOf("") }
     var showSearchBar by remember { mutableStateOf(false) }
 
-    val filteredDevices = remember(devices, searchQuery) {
+    val filteredDevices = remember(devices, searchQuery, settings.deviceAliases) {
         val q = searchQuery.trim()
         if (q.isEmpty()) devices
         else devices.filter {
-            it.hostName.contains(q, ignoreCase = true) ||
+            manager.effectiveDeviceName(it).contains(q, ignoreCase = true) ||
+                it.hostName.contains(q, ignoreCase = true) ||
                 it.gpuName.contains(q, ignoreCase = true) ||
                 it.deviceCode.contains(q, ignoreCase = true)
         }
@@ -964,6 +983,8 @@ private fun DevicesHomeTab(
                     items(filteredDevices, key = { it.deviceId }) { dev ->
                         DeviceCardItem(
                             device = dev,
+                            displayNameOverride = settings.deviceAliases[dev.deviceId],
+                            customMacOverride = settings.deviceCustomMacs[dev.deviceId],
                             onConnect = { manager.connectGroupDevice(dev, headless = false) },
                             onViewOnly = { onViewOnlyDevice(dev) },
                             onOpenTools = { manager.connectGroupDevice(dev, headless = true) },
@@ -1575,10 +1596,432 @@ private fun SettingsTab(
     onReopenOnboarding: () -> Unit,
     bottomContentPadding: androidx.compose.ui.unit.Dp,
 ) {
-    val context = LocalContext.current
     val p = LocalStrataPalette.current
     val settings by manager.settings.collectAsState()
     val devices by manager.devices.collectAsState()
+    val hubStatus by manager.hubStatus.collectAsState()
+    val updateState by manager.appUpdater.state.collectAsState()
+    var showAdvancedNetworkSubscreen by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = showAdvancedNetworkSubscreen) {
+        showAdvancedNetworkSubscreen = false
+    }
+
+    AnimatedContent(targetState = showAdvancedNetworkSubscreen, label = "settings_nav") { inAdvanced ->
+        if (inAdvanced) {
+            AdvancedNetworkSettingsScreen(
+                manager = manager,
+                onBack = { showAdvancedNetworkSubscreen = false },
+                bottomContentPadding = bottomContentPadding,
+            )
+            return@AnimatedContent
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = bottomContentPadding),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("设置", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
+                    Text("设备空间、高级网络、画质与操控偏好", fontSize = 12.sp, color = p.textSecondary)
+                }
+            }
+
+            // 1. Device Space Quick Entry
+            item {
+                StrataSectionLabel("我的设备空间")
+                Spacer(Modifier.height(6.dp))
+                StrataCard(
+                    cornerRadius = 18.dp,
+                    modifier = Modifier.clickable(onClick = onOpenSpaceSheet),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                if (settings.groupCode.isNotBlank()) "管理设备空间（${devices.size} 台设备）" else "创建或加入设备空间",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = p.textPrimary,
+                            )
+                            Text(
+                                if (settings.groupCode.isNotBlank()) "查看恢复码、二维码、空间成员与密钥重置" else "跨网自动加密同步电脑名片与直连线路",
+                                fontSize = 12.sp,
+                                color = p.textSecondary,
+                            )
+                        }
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textSecondary)
+                    }
+                }
+            }
+
+            // 2. Advanced Network & Diagnostics Entry Card (navigates to sub-screen 1:1 like iOS!)
+            item {
+                StrataSectionLabel("网络与中继")
+                Spacer(Modifier.height(6.dp))
+                val turnActiveCount = listOf(settings.cloudflareTurn.enabled, settings.customTurn.enabled).count { it }
+                val workerBadge = if (settings.workerUrl.isNotBlank()) "自建 Worker" else "默认内置信令"
+                val hubBadge = hubStatus?.state?.label ?: "就绪"
+                StrataCard(
+                    cornerRadius = 18.dp,
+                    modifier = Modifier.clickable { showAdvancedNetworkSubscreen = true },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(p.brand.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Rounded.NetworkCheck, contentDescription = null, tint = p.brand, modifier = Modifier.size(20.dp))
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("高级网络与一键诊断", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+                                Text(
+                                    "$workerBadge ($hubBadge) · 中继 ${if (turnActiveCount > 0) "已配 $turnActiveCount 路" else "纯 P2P"}",
+                                    fontSize = 12.sp,
+                                    color = p.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textSecondary)
+                    }
+                }
+            }
+
+            // 3. 串流画质与操控偏好
+            item {
+                StrataSectionLabel("串流画质与操控偏好")
+                Spacer(Modifier.height(6.dp))
+                StrataCard(cornerRadius = 18.dp) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text("默认帧步调模式", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FramePacingMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = settings.framePacingMode == mode,
+                                    onClick = { manager.setFramePacingMode(mode) },
+                                    label = { Text(mode.label, fontSize = 12.sp) },
+                                )
+                            }
+                        }
+
+                        StrataSettingToggleRow(
+                            title = "默认自动双向同步剪贴板",
+                            subtitle = "连接后自动同步文字剪贴板",
+                            checked = settings.autoSyncClipboard,
+                            onCheckedChange = { v -> manager.updateSettings({ it.copy(autoSyncClipboard = v) }) },
+                        )
+
+                        StrataSettingToggleRow(
+                            title = "默认开启真 4:4:4 无损文字色彩",
+                            subtitle = "若设备硬件不支持，串流时将自动回落并同步关闭",
+                            checked = settings.trueColor444,
+                            onCheckedChange = { v -> manager.updateSettings({ it.copy(trueColor444 = v) }) },
+                        )
+
+                        StrataSettingToggleRow(
+                            title = "进入后台自动画中画 (PiP)",
+                            subtitle = "切出 App 时自动收缩为悬浮小窗继续观看",
+                            checked = settings.autoEnterPip,
+                            onCheckedChange = { v -> manager.updateSettings({ it.copy(autoEnterPip = v) }) },
+                        )
+
+                        HorizontalDivider(color = p.border)
+
+                        Text("进远控默认屏幕方向", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            StreamOrientationMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = settings.streamOrientationMode == mode,
+                                    onClick = { manager.setStreamOrientationMode(mode) },
+                                    label = { Text(mode.label, fontSize = 12.sp) },
+                                )
+                            }
+                        }
+
+                        Text("默认操控模式", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TouchControlMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = settings.touchMode == mode,
+                                    onClick = { manager.updateSettings({ it.copy(touchMode = mode) }) },
+                                    label = { Text(mode.label, fontSize = 11.5.sp) },
+                                )
+                            }
+                        }
+
+                        Text("画面适配比例", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AspectScaleMode.entries.forEach { am ->
+                                FilterChip(
+                                    selected = settings.aspectMode == am,
+                                    onClick = { manager.updateSettings({ it.copy(aspectMode = am) }) },
+                                    label = { Text(am.label, fontSize = 12.sp) },
+                                )
+                            }
+                        }
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("触控板指针灵敏度", fontSize = 13.sp, color = p.textPrimary)
+                            Text(String.format("%.2fx", settings.trackpadSensitivity), fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = p.brand)
+                        }
+                        Slider(
+                            value = settings.trackpadSensitivity,
+                            onValueChange = { v -> manager.updateSettings({ it.copy(trackpadSensitivity = v) }) },
+                            valueRange = 0.4f..3.5f,
+                            colors = SliderDefaults.colors(activeTrackColor = p.brand),
+                        )
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("鼠标指针大小", fontSize = 13.sp, color = p.textPrimary)
+                            Text(String.format("%.2fx", settings.cursorScale), fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = p.brand)
+                        }
+                        Slider(
+                            value = settings.cursorScale,
+                            onValueChange = { v -> manager.updateSettings({ it.copy(cursorScale = v.coerceIn(0.8f, 2.4f)) }) },
+                            valueRange = 0.8f..2.4f,
+                            colors = SliderDefaults.colors(activeTrackColor = p.brand),
+                        )
+
+                        StrataSettingToggleRow(
+                            title = "手写笔压感支持",
+                            checked = settings.stylusPressureEnabled,
+                            onCheckedChange = { v -> manager.updateSettings({ it.copy(stylusPressureEnabled = v) }) },
+                        )
+                        StrataSettingToggleRow(
+                            title = "连入桌面后自动静音电脑扬声器",
+                            subtitle = "声音专注本机输出，断开时自动恢复",
+                            checked = settings.autoMuteHost,
+                            onCheckedChange = { v -> manager.updateSettings({ it.copy(autoMuteHost = v) }) },
+                        )
+                        StrataSettingToggleRow(
+                            title = "双指捏合自由缩放画面",
+                            subtitle = "高分屏查看小文字与精细菜单时放大视图",
+                            checked = settings.pinchZoomEnabled,
+                            onCheckedChange = { v -> manager.updateSettings({ it.copy(pinchZoomEnabled = v) }) },
+                        )
+                        StrataSettingToggleRow(
+                            title = "双指自然滚动方向",
+                            checked = settings.naturalScrolling,
+                            onCheckedChange = { v -> manager.updateSettings({ it.copy(naturalScrolling = v) }) },
+                        )
+                        StrataSettingToggleRow(
+                            title = "外接键盘 Command / Meta 映射为 Windows 键",
+                            checked = settings.cmdMapsToWin,
+                            onCheckedChange = { v -> manager.updateSettings({ it.copy(cmdMapsToWin = v) }) },
+                        )
+                        StrataSettingToggleRow(
+                            title = "外接键盘 Fn 映射为 Esc",
+                            checked = settings.fnMapsToEsc,
+                            onCheckedChange = { v -> manager.updateSettings({ it.copy(fnMapsToEsc = v) }) },
+                        )
+                    }
+                }
+            }
+
+            // 4. Appearance & About & Check Updates (Android feature preserved!)
+            item {
+                StrataSectionLabel("外观主题与关于")
+                Spacer(Modifier.height(6.dp))
+                StrataCard(cornerRadius = 18.dp) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text("界面主题", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ThemePreference.entries.forEach { pref ->
+                                FilterChip(
+                                    selected = settings.themePreference == pref,
+                                    onClick = { manager.updateSettings({ it.copy(themePreference = pref) }) },
+                                    label = { Text(pref.label, fontSize = 12.sp) },
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = p.border)
+
+                        // App Auto-Update Card
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "应用更新",
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp,
+                                        color = p.textPrimary,
+                                    )
+                                    Text(
+                                        when (val u = updateState) {
+                                            is AppUpdateState.Checking -> "正在检查 GitHub 最新版本…"
+                                            is AppUpdateState.UpToDate -> "已是最新版本 v${u.currentVersion}"
+                                            is AppUpdateState.Available -> "发现新版本 v${u.release.versionName} (${u.release.assetName})"
+                                            is AppUpdateState.Downloading ->
+                                                "正在下载 ${(u.progress * 100).toInt()}% (${FilePathGuard.formatBytes(u.downloadedBytes)} / ${FilePathGuard.formatBytes(u.totalBytes)})"
+                                            is AppUpdateState.NeedsInstallPermission ->
+                                                "已下载 v${u.release.versionName}，需开启“允许安装未知应用”权限"
+                                            is AppUpdateState.ReadyToInstall ->
+                                                "已就绪 v${u.release.versionName}（SHA-256 校验通过）"
+                                            is AppUpdateState.Failed -> u.message
+                                            AppUpdateState.Idle -> "当前版本 v${BuildConfig.VERSION_NAME}"
+                                        },
+                                        fontSize = 12.sp,
+                                        color = if (updateState is AppUpdateState.Failed) p.danger else p.textSecondary,
+                                    )
+                                }
+                                if (updateState is AppUpdateState.Checking) {
+                                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = p.brand)
+                                }
+                            }
+
+                            if (updateState is AppUpdateState.Downloading) {
+                                val dl = updateState as AppUpdateState.Downloading
+                                LinearProgressIndicator(
+                                    progress = { dl.progress.coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(CircleShape),
+                                    color = p.brand,
+                                )
+                            }
+
+                            if (updateState is AppUpdateState.Available) {
+                                val rel = (updateState as AppUpdateState.Available).release
+                                if (rel.releaseNotes.isNotBlank()) {
+                                    Text(
+                                        rel.releaseNotes.take(240),
+                                        fontSize = 11.5.sp,
+                                        color = p.textSecondary,
+                                        maxLines = 4,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                when (val u = updateState) {
+                                    is AppUpdateState.Available -> {
+                                        Button(
+                                            onClick = { manager.appUpdater.downloadAndInstall(u.release) },
+                                            modifier = Modifier.weight(1f),
+                                            shape = RoundedCornerShape(10.dp),
+                                        ) { Text("下载并安装", fontSize = 12.5.sp) }
+                                    }
+                                    is AppUpdateState.NeedsInstallPermission -> {
+                                        Button(
+                                            onClick = { manager.appUpdater.openInstallPermissionSettings() },
+                                            modifier = Modifier.weight(1f),
+                                            shape = RoundedCornerShape(10.dp),
+                                        ) { Text("授权安装权限", fontSize = 12.5.sp) }
+                                    }
+                                    is AppUpdateState.ReadyToInstall -> {
+                                        Button(
+                                            onClick = { manager.appUpdater.retryInstallIfReady() },
+                                            modifier = Modifier.weight(1f),
+                                            shape = RoundedCornerShape(10.dp),
+                                        ) { Text("继续安装 APK", fontSize = 12.5.sp) }
+                                    }
+                                    is AppUpdateState.Downloading -> {
+                                        OutlinedButton(
+                                            onClick = {},
+                                            enabled = false,
+                                            modifier = Modifier.weight(1f),
+                                            shape = RoundedCornerShape(10.dp),
+                                        ) { Text("正在下载…", fontSize = 12.5.sp) }
+                                    }
+                                    else -> {
+                                        Button(
+                                            onClick = { manager.appUpdater.checkForUpdates(silent = false) },
+                                            modifier = Modifier.weight(1f),
+                                            shape = RoundedCornerShape(10.dp),
+                                        ) { Text("检查更新", fontSize = 12.5.sp) }
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val fallback = (updateState as? AppUpdateState.Available)?.release?.htmlUrl
+                                            ?: (updateState as? AppUpdateState.Failed)?.fallbackUrl
+                                            ?: AppUpdateRelease.RELEASES_PAGE_URL
+                                        manager.appUpdater.openReleasesPage(fallback)
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text("打开 GitHub 发布页", fontSize = 12.sp)
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = p.border)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = onReopenOnboarding),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column {
+                                Text("Strata Remote v${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
+                                Text("端到端加密零月费远程桌面 · 点击查看新手引导", fontSize = 12.sp, color = p.textSecondary)
+                            }
+                            Icon(Icons.Rounded.Security, contentDescription = null, tint = p.brand)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AdvancedNetworkSettingsScreen(
+    manager: StrataSessionManager,
+    onBack: () -> Unit,
+    bottomContentPadding: androidx.compose.ui.unit.Dp,
+) {
+    val context = LocalContext.current
+    val p = LocalStrataPalette.current
+    val settings by manager.settings.collectAsState()
     val hubStatus by manager.hubStatus.collectAsState()
     val isTestingWorker by manager.isTestingWorker.collectAsState()
     val workerTestResult by manager.workerTestResult.collectAsState()
@@ -1587,15 +2030,26 @@ private fun SettingsTab(
 
     var workerUrlEdit by remember(settings.workerUrl) { mutableStateOf(settings.workerUrl) }
     var assistWorkerUrlEdit by remember(settings.assistWorkerUrl) { mutableStateOf(settings.assistWorkerUrl) }
-    var turnEnabled by remember(settings.customTurn) { mutableStateOf(settings.customTurn.enabled) }
-    var turnUrls by remember(settings.customTurn) { mutableStateOf(settings.customTurn.urls.joinToString("\n")) }
-    var turnUser by remember(settings.customTurn) { mutableStateOf(settings.customTurn.username) }
-    var turnPass by remember(settings.customTurn) { mutableStateOf(settings.customTurn.credential) }
+
+    // Cloudflare TURN state
+    var cfTurnEnabled by remember(settings.cloudflareTurn) { mutableStateOf(settings.cloudflareTurn.enabled) }
+    var cfTurnHost by remember(settings.cloudflareTurn) { mutableStateOf(settings.cloudflareTurn.host) }
+    var cfTurnUser by remember(settings.cloudflareTurn) { mutableStateOf(settings.cloudflareTurn.username) }
+    var cfTurnPass by remember(settings.cloudflareTurn) { mutableStateOf(settings.cloudflareTurn.credential) }
+
+    // Self-hosted coturn state (with explicit UDP / TCP / TLS ports)
+    var customTurnEnabled by remember(settings.customTurn) { mutableStateOf(settings.customTurn.enabled) }
+    var customTurnUrls by remember(settings.customTurn) { mutableStateOf(settings.customTurn.urls.joinToString("\n")) }
+    var customTurnUser by remember(settings.customTurn) { mutableStateOf(settings.customTurn.username) }
+    var customTurnPass by remember(settings.customTurn) { mutableStateOf(settings.customTurn.credential) }
+    var customUdpPort by remember(settings.customTurn) { mutableStateOf(settings.customTurn.udpPort.toString()) }
+    var customTcpPort by remember(settings.customTurn) { mutableStateOf(settings.customTurn.tcpPort.toString()) }
+    var customTlsPort by remember(settings.customTurn) { mutableStateOf(settings.customTurn.tlsPort.toString()) }
 
     var showWorkerGuide by remember { mutableStateOf(false) }
+    var showCfGuide by remember { mutableStateOf(false) }
     var showCoturnGuide by remember { mutableStateOf(false) }
     var showNetworkCaveats by remember { mutableStateOf(false) }
-    val updateState by manager.appUpdater.state.collectAsState()
 
     val dockerCoturnSample = """
         docker run -d --name strata-turn --restart unless-stopped --network host \
@@ -1604,821 +2058,644 @@ private fun SettingsTab(
           --realm=turn.example.com --listening-port=3478 --tls-listening-port=443
     """.trimIndent()
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = bottomContentPadding),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("设置", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
-                Text("私有信令 Worker、v5 网络诊断、画质与操控偏好", fontSize = 12.sp, color = p.textSecondary)
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回设置", tint = p.textPrimary)
+            }
+            Column {
+                Text("高级网络与一键诊断", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
+                Text("私有信令 Worker、Cloudflare TURN、自建 coturn 与 NAT 体检", fontSize = 11.5.sp, color = p.textSecondary)
             }
         }
 
-        // 1. Device Space Quick Entry
-        item {
-            StrataSectionLabel("我的设备空间")
-            Spacer(Modifier.height(6.dp))
-            StrataCard(
-                cornerRadius = 18.dp,
-                modifier = Modifier.clickable(onClick = onOpenSpaceSheet),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(
-                            if (settings.groupCode.isNotBlank()) "管理设备空间（${devices.size} 台设备）" else "创建或加入设备空间",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = p.textPrimary,
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomContentPadding),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // 1. Private Signal Worker
+            item {
+                StrataSectionLabel("私有信令 Worker（可选）")
+                Spacer(Modifier.height(6.dp))
+                StrataCard(cornerRadius = 18.dp) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(11.dp),
+                    ) {
+                        val statusDot = when {
+                            hubStatus == null -> p.offlineBadge
+                            hubStatus!!.isConnected -> p.online
+                            hubStatus!!.state == HubConnectionState.ERROR -> p.danger
+                            else -> p.warn
+                        }
+                        val statusTitle = when {
+                            hubStatus == null -> if (settings.groupCode.isBlank()) {
+                                "未加入设备空间（默认内置加密信令）"
+                            } else {
+                                "信令连接状态等待中"
+                            }
+                            else -> {
+                                val prefix = if (hubStatus!!.isCustomWorker) "自建 Worker" else "内置加密信令"
+                                "$prefix · ${hubStatus!!.state.label}"
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(9.dp)
+                                        .clip(CircleShape)
+                                        .background(statusDot),
+                                )
+                                Text(statusTitle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+                            }
+                            hubStatus?.worker?.takeIf { it.isNotBlank() }?.let { w ->
+                                Text(w, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = p.textSecondary)
+                            }
+                            hubStatus?.detail?.takeIf { it.isNotBlank() }?.let { detail ->
+                                Text(detail, fontSize = 12.sp, color = p.danger)
+                            }
+                        }
+
+                        HorizontalDivider(color = p.border)
+
+                        Text("99% 的用户可以留空，免费使用内置加密信令服务。", fontSize = 12.5.sp, color = p.textSecondary)
+
+                        OutlinedTextField(
+                            value = workerUrlEdit,
+                            onValueChange = {
+                                workerUrlEdit = it
+                                manager.clearWorkerTestResult()
+                            },
+                            label = { Text("设备空间同步 Worker 地址（留空用默认）") },
+                            placeholder = { Text("https://signal.your-domain.com") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
                         )
-                        Text(
-                            if (settings.groupCode.isNotBlank()) "查看恢复码、二维码、空间成员与密钥重置" else "跨网自动加密同步电脑名片与直连线路",
-                            fontSize = 12.sp,
-                            color = p.textSecondary,
-                        )
-                    }
-                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textSecondary)
-                }
-            }
-        }
 
-        // 2. Private Signal Worker (1:1 aligned with iOS v5.1.0!)
-        item {
-            StrataSectionLabel("私有信令 Worker（可选）")
-            Spacer(Modifier.height(6.dp))
-            StrataCard(cornerRadius = 18.dp) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(11.dp),
-                ) {
-                    // Live Hub Status Row
-                    val statusDot = when {
-                        hubStatus == null -> p.offlineBadge
-                        hubStatus!!.isConnected -> p.online
-                        hubStatus!!.state == HubConnectionState.ERROR -> p.danger
-                        else -> p.warn
-                    }
-                    val statusTitle = when {
-                        hubStatus == null -> if (settings.groupCode.isBlank()) {
-                            "未加入设备空间（默认内置加密信令）"
-                        } else {
-                            "信令连接状态等待中"
-                        }
-                        else -> {
-                            val prefix = if (hubStatus!!.isCustomWorker) "自建 Worker" else "内置加密信令"
-                            "$prefix · ${hubStatus!!.state.label}"
-                        }
-                    }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (settings.groupCode.isNotBlank()) {
+                                Button(
+                                    onClick = {
+                                        val clean = StrataProtocolConstants.sanitizeWorkerUrl(workerUrlEdit)
+                                        workerUrlEdit = clean
+                                        manager.updateSettings({ it.copy(workerUrl = clean) }, restartGroup = true)
+                                        manager.showToast("已应用 Worker 配置并重连设备空间")
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("应用并重连设备空间", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
 
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(9.dp)
-                                    .clip(CircleShape)
-                                    .background(statusDot),
-                            )
-                            Text(statusTitle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
-                        }
-                        hubStatus?.worker?.takeIf { it.isNotBlank() }?.let { w ->
-                            Text(w, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = p.textSecondary)
-                        }
-                        hubStatus?.detail?.takeIf { it.isNotBlank() }?.let { detail ->
-                            Text(detail, fontSize = 12.sp, color = p.danger)
-                        }
-                    }
-
-                    HorizontalDivider(color = p.border)
-
-                    Text("99% 的用户可以留空，免费使用内置加密信令服务。", fontSize = 12.5.sp, color = p.textSecondary)
-
-                    OutlinedTextField(
-                        value = workerUrlEdit,
-                        onValueChange = {
-                            workerUrlEdit = it
-                            manager.clearWorkerTestResult()
-                        },
-                        label = { Text("设备空间同步 Worker 地址（留空用默认）") },
-                        placeholder = { Text("https://signal.your-domain.com") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                    )
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (settings.groupCode.isNotBlank()) {
-                            Button(
-                                onClick = {
-                                    val clean = StrataProtocolConstants.sanitizeWorkerUrl(workerUrlEdit)
-                                    workerUrlEdit = clean
-                                    manager.updateSettings({ it.copy(workerUrl = clean) }, restartGroup = true)
-                                    manager.showToast("已应用 Worker 配置并重连设备空间")
-                                },
+                            OutlinedButton(
+                                onClick = { manager.testWorkerConnectivity(workerUrlEdit) },
+                                enabled = !isTestingWorker,
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text("应用并重连设备空间", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (isTestingWorker) {
+                                    CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("测试中…", fontSize = 12.sp)
+                                } else {
+                                    Icon(Icons.Rounded.Bolt, contentDescription = null, tint = p.brand, modifier = Modifier.size(17.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("一键测试 Worker 连通性", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                         }
 
-                        OutlinedButton(
-                            onClick = { manager.testWorkerConnectivity(workerUrlEdit) },
-                            enabled = !isTestingWorker,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            if (isTestingWorker) {
-                                CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
-                                Spacer(Modifier.width(6.dp))
-                                Text("测试中…", fontSize = 12.sp)
-                            } else {
-                                Icon(Icons.Rounded.Bolt, contentDescription = null, tint = p.brand, modifier = Modifier.size(17.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("一键测试 Worker 连通性", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
-
-                    // Worker Test Result Card
-                    workerTestResult?.let { res ->
-                        val resColor = if (res.ok) p.online else p.danger
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = resColor.copy(alpha = 0.10f),
-                            border = BorderStroke(1.dp, resColor.copy(alpha = 0.30f)),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(11.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                        workerTestResult?.let { res ->
+                            val resColor = if (res.ok) p.online else p.danger
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = resColor.copy(alpha = 0.10f),
+                                border = BorderStroke(1.dp, resColor.copy(alpha = 0.30f)),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                Column(
+                                    modifier = Modifier.padding(11.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     Row(
+                                        modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
-                                        Icon(
-                                            if (res.ok) Icons.Rounded.CheckCircle else Icons.Rounded.Cancel,
-                                            contentDescription = null,
-                                            tint = resColor,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                        Text(
-                                            if (res.ok) "连通正常" else "连通失败",
-                                            color = resColor,
-                                            fontSize = 12.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                        )
-                                    }
-                                    res.rttMs?.let { rtt ->
-                                        Text(
-                                            "${rtt.toInt()} ms",
-                                            color = p.textSecondary,
-                                            fontSize = 12.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                        )
-                                    }
-                                }
-                                Text(
-                                    res.message,
-                                    color = if (res.ok) p.textPrimary else p.danger,
-                                    fontSize = 12.sp,
-                                )
-                            }
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = assistWorkerUrlEdit,
-                        onValueChange = { assistWorkerUrlEdit = it },
-                        label = { Text("远程协助 9 位码信令地址（留空用默认）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        TextButton(
-                            onClick = {
-                                val cleanAssist = StrataProtocolConstants.sanitizeWorkerUrl(assistWorkerUrlEdit)
-                                assistWorkerUrlEdit = cleanAssist
-                                manager.updateSettings({ it.copy(assistWorkerUrl = cleanAssist) })
-                                manager.showToast("已保存远程协助信令地址")
-                            },
-                        ) {
-                            Text("保存协助信令地址", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        TextButton(
-                            onClick = {
-                                val uri = Uri.parse(
-                                    "https://deploy.workers.cloudflare.com/?url=https://github.com/suuk324/StrataRemote/tree/main/workers/signal-worker",
-                                )
-                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                            },
-                        ) {
-                            Text("Cloudflare 一键部署", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            Spacer(Modifier.width(4.dp))
-                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
-                        }
-                    }
-
-                    HorizontalDivider(color = p.border)
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showWorkerGuide = !showWorkerGuide },
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "3 分钟免费自建私人信令中心（两种零门槛方式）",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = p.brand,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Icon(
-                            if (showWorkerGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = null,
-                            tint = p.brand,
-                        )
-                    }
-
-                    AnimatedVisibility(visible = showWorkerGuide) {
-                        val cliCmd = "git clone https://github.com/suuk324/StrataRemote.git\ncd StrataRemote/workers/signal-worker\nnpm install\nnpx wrangler deploy"
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(p.surface2)
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text("仅转发端到端加密握手信令与在线名片，绝不经过桌面视频与文件流量。", fontSize = 11.5.sp, color = p.textSecondary)
-                            Text("方式一：命令行 4 行部署（推荐）：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
-                            Text(cliCmd, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = p.cyan)
-                            OutlinedButton(
-                                onClick = {
-                                    val cm = context.getSystemService(ClipboardManager::class.java)
-                                    cm?.setPrimaryClip(ClipData.newPlainText("WorkerCmd", cliCmd))
-                                    manager.showToast("已复制 Worker 部署命令")
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            ) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(5.dp))
-                                Text("复制 Worker 部署命令", fontSize = 11.5.sp)
-                            }
-                            HorizontalDivider(color = p.border)
-                            Text("方式二：零命令行网页一键导入 GitHub：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
-                            Text(
-                                "1. Fork suuk324/StrataRemote 到自己的 GitHub 账号。\n" +
-                                    "2. 在 Cloudflare Workers & Pages 导入 Fork，Root directory 填 workers/signal-worker 点击 Deploy。\n" +
-                                    "3. 若国内直连 *.workers.dev 受限，可在 Worker Domains 绑定自己的域名。",
-                                fontSize = 11.5.sp,
-                                color = p.textSecondary,
-                                lineHeight = 17.sp,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. One-Click v5 Network Diagnostics + Cloudflare / Custom TURN
-        item {
-            StrataSectionLabel("网络诊断与 TURN 中继")
-            Spacer(Modifier.height(6.dp))
-            StrataCard(cornerRadius = 18.dp) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column {
-                            Text("一键 v5 网络诊断", fontWeight = FontWeight.Bold, fontSize = 15.5.sp, color = p.textPrimary)
-                            Text("NAT 类型、IPv6、USB、STUN 与中继连通体检", fontSize = 12.sp, color = p.textSecondary)
-                        }
-                        Icon(Icons.Rounded.NetworkCheck, contentDescription = null, tint = p.cyan)
-                    }
-
-                    Button(
-                        onClick = { manager.runDiagnostics() },
-                        enabled = !diagRunning,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        if (diagRunning) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
-                            Spacer(Modifier.width(8.dp))
-                            Text("正在检测 STUN / IPv6 / USB / TURN…")
-                        } else {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("一键开始网络诊断（大白话报告）")
-                        }
-                    }
-
-                    diagReport?.let { rep ->
-                        DiagReportCard(rep)
-                    }
-
-                    HorizontalDivider(color = p.border)
-
-                    StrataSettingToggleRow(
-                        title = "Cloudflare TURN / 自建 coturn 中继",
-                        subtitle = "仅对称 NAT4 或严格公司内网直连失败时作为保底通道",
-                        checked = turnEnabled,
-                        onCheckedChange = { turnEnabled = it },
-                    )
-
-                    AnimatedVisibility(visible = turnEnabled) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = turnUrls,
-                                onValueChange = { turnUrls = it },
-                                label = { Text("TURN 服务器地址（每行一个）") },
-                                placeholder = { Text("turn:turn.cloudflare.com:3478?transport=udp") },
-                                minLines = 2,
-                                maxLines = 4,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp),
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = turnUser,
-                                    onValueChange = { turnUser = it },
-                                    label = { Text("TURN 用户名") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                )
-                                OutlinedTextField(
-                                    value = turnPass,
-                                    onValueChange = { turnPass = it },
-                                    label = { Text("Credential 密钥") },
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                )
-                            }
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { showCoturnGuide = !showCoturnGuide }
-                                    .padding(vertical = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("查看 Cloudflare TURN 1TB 免费申请 & Docker coturn 命令", fontSize = 12.sp, color = p.brand, fontWeight = FontWeight.SemiBold)
-                                Icon(
-                                    if (showCoturnGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                    contentDescription = null,
-                                    tint = p.brand,
-                                )
-                            }
-
-                            AnimatedVisibility(visible = showCoturnGuide) {
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = p.surface2,
-                                    border = BorderStroke(1.dp, p.border),
-                                ) {
-                                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(
-                                            "1. Cloudflare Calls 免费 TURN（每月 1TB）：登录 dash.cloudflare.com → Calls → TURN Keys 创建密钥，填入上方即可。",
-                                            fontSize = 11.5.sp,
-                                            color = p.textSecondary,
-                                        )
-                                        Text("2. 自有 VPS 一行 Docker 启动 coturn（放行 3478/443）：", fontSize = 11.5.sp, color = p.textPrimary, fontWeight = FontWeight.Medium)
-                                        Text(dockerCoturnSample, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = p.cyan)
-                                        TextButton(
-                                            onClick = {
-                                                val cm = context.getSystemService(ClipboardManager::class.java)
-                                                cm?.setPrimaryClip(ClipData.newPlainText("CoturnDocker", dockerCoturnSample))
-                                                manager.showToast("已复制 Docker coturn 启动命令")
-                                            },
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
-                                            Text("复制 Docker 启动命令", fontSize = 11.5.sp)
+                                            Icon(
+                                                if (res.ok) Icons.Rounded.CheckCircle else Icons.Rounded.Cancel,
+                                                contentDescription = null,
+                                                tint = resColor,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Text(
+                                                if (res.ok) "连通正常" else "连通失败",
+                                                color = resColor,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                        }
+                                        res.rttMs?.let { rtt ->
+                                            Text("${rtt.toInt()} ms", color = p.textSecondary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                                         }
                                     }
+                                    Text(res.message, color = if (res.ok) p.textPrimary else p.danger, fontSize = 12.sp)
                                 }
                             }
                         }
-                    }
 
-                    Button(
-                        onClick = {
-                            val parsedUrls = turnUrls.lines()
-                                .flatMap { it.split(',') }
-                                .map { it.trim() }
-                                .filter { it.isNotEmpty() }
-                            val cleanWorker = StrataProtocolConstants.sanitizeWorkerUrl(workerUrlEdit)
-                            val cleanAssist = StrataProtocolConstants.sanitizeWorkerUrl(assistWorkerUrlEdit)
-                            workerUrlEdit = cleanWorker
-                            assistWorkerUrlEdit = cleanAssist
-                            manager.updateSettings(
-                                { s ->
-                                    s.copy(
-                                        workerUrl = cleanWorker,
-                                        assistWorkerUrl = cleanAssist,
-                                        customTurn = s.customTurn.copy(
-                                            enabled = turnEnabled,
-                                            urls = parsedUrls,
-                                            username = turnUser.trim(),
-                                            credential = turnPass,
-                                        ),
-                                    )
-                                },
-                                restartGroup = true,
-                            )
-                            manager.showToast("网络与中继配置已加密保存")
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Text("保存网络与中继配置", fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-        }
-
-        // 3.5 Collapsible Signaling & TURN Caveats Card
-        item {
-            StrataCard(cornerRadius = 18.dp) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showNetworkCaveats = !showNetworkCaveats },
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "信令中心 & TURN 中继使用前必读 / 常见坑点",
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = p.brand,
-                            modifier = Modifier.weight(1f),
+                        OutlinedTextField(
+                            value = assistWorkerUrlEdit,
+                            onValueChange = { assistWorkerUrlEdit = it },
+                            label = { Text("远程协助 9 位码信令地址（留空用默认）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
                         )
-                        Icon(
-                            if (showNetworkCaveats) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = null,
-                            tint = p.brand,
-                        )
-                    }
-                    AnimatedVisibility(visible = showNetworkCaveats) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(p.surface2)
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(7.dp),
-                        ) {
-                            Text(
-                                "1. 默认公共信令 (EMQX)：零配置即用，但受公共服务器可用性与高峰期波动影响。",
-                                fontSize = 12.sp,
-                                color = p.textPrimary,
-                                lineHeight = 17.sp,
-                            )
-                            Text(
-                                "2. 自建 Cloudflare Worker 私人信令：国内直连 *.workers.dev 极易被阻断（TLS 重置），国内使用务必在 Cloudflare 绑定自定义域名；且同一设备空间内的全部设备（电脑/iOS/Android）必须填写完全一致的 Worker 地址，否则互相看不到在线状态。",
-                                fontSize = 12.sp,
-                                color = p.textPrimary,
-                                lineHeight = 17.sp,
-                            )
-                            Text(
-                                "3. 无 TURN 纯 P2P 直连：完全免费、延迟最低，支持家用宽带 ↔ 5G 穿透；但双端均为严格对称 NAT（如校园网/公司内网 ↔ 5G）时无法直连，必须配置 TURN 中继。",
-                                fontSize = 12.sp,
-                                color = p.textPrimary,
-                                lineHeight = 17.sp,
-                            )
-                            Text(
-                                "4. Cloudflare Calls TURN vs 自建国内 coturn：Cloudflare 每月免费 1TB 但节点在海外、走中继延迟较高；追求低延迟中继需自建国内 VPS coturn。",
-                                fontSize = 12.sp,
-                                color = p.textPrimary,
-                                lineHeight = 17.sp,
-                            )
-                            Text(
-                                "5. 隐私幕布边界提示：Windows UAC 管理员提权弹窗位于系统安全桌面，应用级隐私幕布无法遮挡 UAC 弹窗。",
-                                fontSize = 12.sp,
-                                color = p.textSecondary,
-                                lineHeight = 17.sp,
-                            )
-                        }
-                    }
-                }
-            }
-        }
 
-        // 4. 串流画质与操控偏好
-        item {
-            StrataSectionLabel("串流画质与操控偏好")
-            Spacer(Modifier.height(6.dp))
-            StrataCard(cornerRadius = 18.dp) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Text("默认帧步调模式", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FramePacingMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = settings.framePacingMode == mode,
-                                onClick = { manager.setFramePacingMode(mode) },
-                                label = { Text(mode.label, fontSize = 12.sp) },
-                            )
-                        }
-                    }
-
-                    StrataSettingToggleRow(
-                        title = "默认开启真 4:4:4 无损文字色彩",
-                        subtitle = "若设备硬件不支持，串流时将自动回落并同步关闭",
-                        checked = settings.trueColor444,
-                        onCheckedChange = { v -> manager.updateSettings({ it.copy(trueColor444 = v) }) },
-                    )
-
-                    StrataSettingToggleRow(
-                        title = "进入后台自动画中画 (PiP)",
-                        subtitle = "切出 App 时自动收缩为悬浮小窗继续观看",
-                        checked = settings.autoEnterPip,
-                        onCheckedChange = { v -> manager.updateSettings({ it.copy(autoEnterPip = v) }) },
-                    )
-
-                    HorizontalDivider(color = p.border)
-
-                    Text("进远控默认屏幕方向", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        StreamOrientationMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = settings.streamOrientationMode == mode,
-                                onClick = { manager.setStreamOrientationMode(mode) },
-                                label = { Text(mode.label, fontSize = 12.sp) },
-                            )
-                        }
-                    }
-
-                    Text("默认操控模式", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TouchControlMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = settings.touchMode == mode,
-                                onClick = { manager.updateSettings({ it.copy(touchMode = mode) }) },
-                                label = { Text(mode.label, fontSize = 11.5.sp) },
-                            )
-                        }
-                    }
-
-                    Text("画面适配比例", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AspectScaleMode.entries.forEach { am ->
-                            FilterChip(
-                                selected = settings.aspectMode == am,
-                                onClick = { manager.updateSettings({ it.copy(aspectMode = am) }) },
-                                label = { Text(am.label, fontSize = 12.sp) },
-                            )
-                        }
-                    }
-
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("触控板指针灵敏度", fontSize = 13.sp, color = p.textPrimary)
-                        Text(String.format("%.2fx", settings.trackpadSensitivity), fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = p.brand)
-                    }
-                    Slider(
-                        value = settings.trackpadSensitivity,
-                        onValueChange = { v -> manager.updateSettings({ it.copy(trackpadSensitivity = v) }) },
-                        valueRange = 0.4f..3.5f,
-                        colors = SliderDefaults.colors(activeTrackColor = p.brand),
-                    )
-
-                    StrataSettingToggleRow(
-                        title = "连入桌面后自动静音电脑扬声器",
-                        subtitle = "声音专注本机输出，断开时自动恢复",
-                        checked = settings.autoMuteHost,
-                        onCheckedChange = { v -> manager.updateSettings({ it.copy(autoMuteHost = v) }) },
-                    )
-                    StrataSettingToggleRow(
-                        title = "双指捏合自由缩放画面",
-                        subtitle = "高分屏查看小文字与精细菜单时放大视图",
-                        checked = settings.pinchZoomEnabled,
-                        onCheckedChange = { v -> manager.updateSettings({ it.copy(pinchZoomEnabled = v) }) },
-                    )
-                    StrataSettingToggleRow(
-                        title = "双指自然滚动方向",
-                        checked = settings.naturalScrolling,
-                        onCheckedChange = { v -> manager.updateSettings({ it.copy(naturalScrolling = v) }) },
-                    )
-                    StrataSettingToggleRow(
-                        title = "外接键盘 Command / Meta 映射为 Windows 键",
-                        checked = settings.cmdMapsToWin,
-                        onCheckedChange = { v -> manager.updateSettings({ it.copy(cmdMapsToWin = v) }) },
-                    )
-                    StrataSettingToggleRow(
-                        title = "外接键盘 Fn 映射为 Esc",
-                        checked = settings.fnMapsToEsc,
-                        onCheckedChange = { v -> manager.updateSettings({ it.copy(fnMapsToEsc = v) }) },
-                    )
-                }
-            }
-        }
-
-        // 5. Appearance & About
-        item {
-            StrataSectionLabel("外观主题与关于")
-            Spacer(Modifier.height(6.dp))
-            StrataCard(cornerRadius = 18.dp) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Text("界面主题", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ThemePreference.entries.forEach { pref ->
-                            FilterChip(
-                                selected = settings.themePreference == pref,
-                                onClick = { manager.updateSettings({ it.copy(themePreference = pref) }) },
-                                label = { Text(pref.label, fontSize = 12.sp) },
-                            )
-                        }
-                    }
-
-                    HorizontalDivider(color = p.border)
-
-                    // App Auto-Update Card
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    "应用更新",
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 14.sp,
-                                    color = p.textPrimary,
-                                )
-                                Text(
-                                    when (val u = updateState) {
-                                        is AppUpdateState.Checking -> "正在检查 GitHub 最新版本…"
-                                        is AppUpdateState.UpToDate -> "已是最新版本 v${u.currentVersion}"
-                                        is AppUpdateState.Available -> "发现新版本 v${u.release.versionName} (${u.release.assetName})"
-                                        is AppUpdateState.Downloading ->
-                                            "正在下载 ${(u.progress * 100).toInt()}% (${FilePathGuard.formatBytes(u.downloadedBytes)} / ${FilePathGuard.formatBytes(u.totalBytes)})"
-                                        is AppUpdateState.NeedsInstallPermission ->
-                                            "已下载 v${u.release.versionName}，需开启“允许安装未知应用”权限"
-                                        is AppUpdateState.ReadyToInstall ->
-                                            "已就绪 v${u.release.versionName}（SHA-256 校验通过）"
-                                        is AppUpdateState.Failed -> u.message
-                                        AppUpdateState.Idle -> "当前版本 v${BuildConfig.VERSION_NAME}"
-                                    },
-                                    fontSize = 12.sp,
-                                    color = if (updateState is AppUpdateState.Failed) p.danger else p.textSecondary,
-                                )
+                            TextButton(
+                                onClick = {
+                                    val cleanAssist = StrataProtocolConstants.sanitizeWorkerUrl(assistWorkerUrlEdit)
+                                    assistWorkerUrlEdit = cleanAssist
+                                    manager.updateSettings({ it.copy(assistWorkerUrl = cleanAssist) })
+                                    manager.showToast("已保存远程协助信令地址")
+                                },
+                            ) {
+                                Text("保存协助信令地址", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
-                            if (updateState is AppUpdateState.Checking) {
-                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = p.brand)
+                            TextButton(
+                                onClick = {
+                                    val uri = Uri.parse(
+                                        "https://deploy.workers.cloudflare.com/?url=https://github.com/suuk324/StrataRemote/tree/main/workers/signal-worker",
+                                    )
+                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                                },
+                            ) {
+                                Text("Cloudflare 一键部署", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.width(4.dp))
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
                             }
                         }
 
-                        if (updateState is AppUpdateState.Downloading) {
-                            val dl = updateState as AppUpdateState.Downloading
-                            LinearProgressIndicator(
-                                progress = { dl.progress.coerceIn(0f, 1f) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(5.dp)
-                                    .clip(CircleShape),
+                        HorizontalDivider(color = p.border)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showWorkerGuide = !showWorkerGuide },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "3 分钟免费自建私人信令中心（两种零门槛方式）",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
                                 color = p.brand,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(
+                                if (showWorkerGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = p.brand,
                             )
                         }
 
-                        if (updateState is AppUpdateState.Available) {
-                            val rel = (updateState as AppUpdateState.Available).release
-                            if (rel.releaseNotes.isNotBlank()) {
+                        AnimatedVisibility(visible = showWorkerGuide) {
+                            val cliCmd = "git clone https://github.com/suuk324/StrataRemote.git\ncd StrataRemote/workers/signal-worker\nnpm install\nnpx wrangler deploy"
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(p.surface2)
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text("仅转发端到端加密握手信令与在线名片，绝不经过桌面视频与文件流量。", fontSize = 11.5.sp, color = p.textSecondary)
+                                Text("方式一：命令行 4 行部署（推荐）：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+                                Text(cliCmd, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = p.cyan)
+                                OutlinedButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(ClipboardManager::class.java)
+                                        cm?.setPrimaryClip(ClipData.newPlainText("WorkerCmd", cliCmd))
+                                        manager.showToast("已复制 Worker 部署命令")
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("复制 Worker 部署命令", fontSize = 11.5.sp)
+                                }
+                                HorizontalDivider(color = p.border)
+                                Text("方式二：零命令行网页一键导入 GitHub：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
                                 Text(
-                                    rel.releaseNotes.take(240),
+                                    "1. Fork suuk324/StrataRemote 到自己的 GitHub 账号。\n" +
+                                        "2. 在 Cloudflare Workers & Pages 导入 Fork，Root directory 填 workers/signal-worker 点击 Deploy。\n" +
+                                        "3. 若国内直连 *.workers.dev 受限，可在 Worker Domains 绑定自己的域名。",
                                     fontSize = 11.5.sp,
                                     color = p.textSecondary,
-                                    maxLines = 4,
-                                    overflow = TextOverflow.Ellipsis,
+                                    lineHeight = 17.sp,
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Dedicated Card: Cloudflare TURN 免费中继（1TB/月）
+            item {
+                StrataSectionLabel("Cloudflare TURN 免费中继（1TB/月）")
+                Spacer(Modifier.height(6.dp))
+                StrataCard(cornerRadius = 18.dp) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Rounded.Cloud, contentDescription = null, tint = p.brand, modifier = Modifier.size(18.dp))
+                            Text("Cloudflare TURN 免费中继（1TB/月）", fontWeight = FontWeight.Bold, fontSize = 14.5.sp, color = p.textPrimary)
+                        }
+                        StrataSettingToggleRow(
+                            title = "启用 Cloudflare TURN 中继",
+                            subtitle = "对称 NAT4 / 严格内网打洞失败时保底中继",
+                            checked = cfTurnEnabled,
+                            onCheckedChange = { cfTurnEnabled = it },
+                        )
+                        AnimatedVisibility(visible = cfTurnEnabled) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = cfTurnHost,
+                                    onValueChange = { cfTurnHost = it },
+                                    label = { Text("Cloudflare TURN 主机域名") },
+                                    placeholder = { Text("turn.cloudflare.com") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = cfTurnUser,
+                                        onValueChange = { cfTurnUser = it },
+                                        label = { Text("TURN Key / Username") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                    )
+                                    OutlinedTextField(
+                                        value = cfTurnPass,
+                                        onValueChange = { cfTurnPass = it },
+                                        label = { Text("Credential 密钥") },
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                    )
+                                }
                             }
                         }
 
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showCfGuide = !showCfGuide }
+                                .padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            when (val u = updateState) {
-                                is AppUpdateState.Available -> {
-                                    Button(
-                                        onClick = { manager.appUpdater.downloadAndInstall(u.release) },
-                                        modifier = Modifier.weight(1f),
-                                        shape = RoundedCornerShape(10.dp),
-                                    ) { Text("下载并安装", fontSize = 12.5.sp) }
-                                }
-                                is AppUpdateState.NeedsInstallPermission -> {
-                                    Button(
-                                        onClick = { manager.appUpdater.openInstallPermissionSettings() },
-                                        modifier = Modifier.weight(1f),
-                                        shape = RoundedCornerShape(10.dp),
-                                    ) { Text("授权安装权限", fontSize = 12.5.sp) }
-                                }
-                                is AppUpdateState.ReadyToInstall -> {
-                                    Button(
-                                        onClick = { manager.appUpdater.retryInstallIfReady() },
-                                        modifier = Modifier.weight(1f),
-                                        shape = RoundedCornerShape(10.dp),
-                                    ) { Text("继续安装 APK", fontSize = 12.5.sp) }
-                                }
-                                is AppUpdateState.Downloading -> {
-                                    OutlinedButton(
-                                        onClick = {},
-                                        enabled = false,
-                                        modifier = Modifier.weight(1f),
-                                        shape = RoundedCornerShape(10.dp),
-                                    ) { Text("正在下载…", fontSize = 12.5.sp) }
-                                }
-                                else -> {
-                                    Button(
-                                        onClick = { manager.appUpdater.checkForUpdates(silent = false) },
-                                        modifier = Modifier.weight(1f),
-                                        shape = RoundedCornerShape(10.dp),
-                                    ) { Text("检查更新", fontSize = 12.5.sp) }
-                                }
+                            Text("查看 Cloudflare 1TB 免费 TURN 申请步骤", fontSize = 12.sp, color = p.brand, fontWeight = FontWeight.SemiBold)
+                            Icon(
+                                if (showCfGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = p.brand,
+                            )
+                        }
+                        AnimatedVisibility(visible = showCfGuide) {
+                            Surface(shape = RoundedCornerShape(12.dp), color = p.surface2, border = BorderStroke(1.dp, p.border)) {
+                                Text(
+                                    "登录 dash.cloudflare.com → Realtime / Calls → TURN Keys 创建密钥，填入 Host (turn.cloudflare.com)、Username 与 Credential 即可畅享每月 1TB 免费中继。",
+                                    modifier = Modifier.padding(12.dp),
+                                    fontSize = 11.5.sp,
+                                    color = p.textSecondary,
+                                    lineHeight = 17.sp,
+                                )
                             }
-                            OutlinedButton(
-                                onClick = {
-                                    val fallback = (updateState as? AppUpdateState.Available)?.release?.htmlUrl
-                                        ?: (updateState as? AppUpdateState.Failed)?.fallbackUrl
-                                        ?: AppUpdateRelease.RELEASES_PAGE_URL
-                                    manager.appUpdater.openReleasesPage(fallback)
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Text("打开 GitHub 发布页", fontSize = 12.sp)
-                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                val normalizedHost = cfTurnHost.trim().ifBlank { "turn.cloudflare.com" }
+                                cfTurnHost = normalizedHost
+                                manager.updateSettings({ s ->
+                                    s.copy(
+                                        cloudflareTurn = s.cloudflareTurn.copy(
+                                            enabled = cfTurnEnabled,
+                                            host = normalizedHost,
+                                            username = cfTurnUser.trim(),
+                                            credential = cfTurnPass,
+                                        ),
+                                    )
+                                })
+                                manager.showToast("已加密保存 Cloudflare TURN 配置")
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("保存 Cloudflare TURN 配置", fontWeight = FontWeight.SemiBold)
                         }
                     }
+                }
+            }
 
-                    HorizontalDivider(color = p.border)
-
-                    Row(
+            // 3. Dedicated Card: 自建 coturn 中继服务器（含 UDP/TCP/TLS 端口）
+            item {
+                StrataSectionLabel("自建 coturn 中继服务器（含 UDP/TCP/TLS 端口）")
+                Spacer(Modifier.height(6.dp))
+                StrataCard(cornerRadius = 18.dp) {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(onClick = onReopenOnboarding),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Column {
-                            Text("Strata Remote v${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
-                            Text("端到端加密零月费远程桌面 · 点击查看新手引导", fontSize = 12.sp, color = p.textSecondary)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Rounded.Dns, contentDescription = null, tint = p.cyan, modifier = Modifier.size(18.dp))
+                            Text("自建 coturn 中继服务器（含 UDP/TCP/TLS 端口）", fontWeight = FontWeight.Bold, fontSize = 14.5.sp, color = p.textPrimary)
                         }
-                        Icon(Icons.Rounded.Security, contentDescription = null, tint = p.brand)
+                        StrataSettingToggleRow(
+                            title = "启用自建 coturn 中继",
+                            subtitle = "优先于公共 TURN 竞速探测，延迟更低且全端口兜底",
+                            checked = customTurnEnabled,
+                            onCheckedChange = { customTurnEnabled = it },
+                        )
+                        AnimatedVisibility(visible = customTurnEnabled) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = customTurnUrls,
+                                    onValueChange = { customTurnUrls = it },
+                                    label = { Text("服务器 IP 或域名") },
+                                    placeholder = { Text("turn.example.com 或 turn:1.2.3.4:3478") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = customTurnUser,
+                                        onValueChange = { customTurnUser = it },
+                                        label = { Text("TURN 用户名") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                    )
+                                    OutlinedTextField(
+                                        value = customTurnPass,
+                                        onValueChange = { customTurnPass = it },
+                                        label = { Text("Credential 密钥") },
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = customUdpPort,
+                                        onValueChange = { customUdpPort = it.filter { ch -> ch.isDigit() }.take(5) },
+                                        label = { Text("UDP 端口") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                    )
+                                    OutlinedTextField(
+                                        value = customTcpPort,
+                                        onValueChange = { customTcpPort = it.filter { ch -> ch.isDigit() }.take(5) },
+                                        label = { Text("TCP 端口") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                    )
+                                    OutlinedTextField(
+                                        value = customTlsPort,
+                                        onValueChange = { customTlsPort = it.filter { ch -> ch.isDigit() }.take(5) },
+                                        label = { Text("TLS 端口") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showCoturnGuide = !showCoturnGuide }
+                                .padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("查看自建 VPS 一行 Docker coturn 启动命令", fontSize = 12.sp, color = p.brand, fontWeight = FontWeight.SemiBold)
+                            Icon(
+                                if (showCoturnGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = p.brand,
+                            )
+                        }
+
+                        AnimatedVisibility(visible = showCoturnGuide) {
+                            Surface(shape = RoundedCornerShape(12.dp), color = p.surface2, border = BorderStroke(1.dp, p.border)) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("自有 VPS 一行 Docker 启动 coturn（放行 3478/443）：", fontSize = 11.5.sp, color = p.textPrimary, fontWeight = FontWeight.Medium)
+                                    Text(dockerCoturnSample, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = p.cyan)
+                                    TextButton(
+                                        onClick = {
+                                            val cm = context.getSystemService(ClipboardManager::class.java)
+                                            cm?.setPrimaryClip(ClipData.newPlainText("CoturnDocker", dockerCoturnSample))
+                                            manager.showToast("已复制 Docker coturn 启动命令")
+                                        },
+                                    ) { Text("复制 Docker 启动命令", fontSize = 11.5.sp) }
+                                }
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                val parsedUrls = customTurnUrls.lines()
+                                    .flatMap { it.split(',') }
+                                    .map { it.trim() }
+                                    .filter { it.isNotEmpty() }
+                                val udp = (customUdpPort.toIntOrNull() ?: 3478).coerceIn(1, 65535)
+                                val tcp = (customTcpPort.toIntOrNull() ?: 3478).coerceIn(1, 65535)
+                                val tls = (customTlsPort.toIntOrNull() ?: 443).coerceIn(1, 65535)
+                                customUdpPort = udp.toString()
+                                customTcpPort = tcp.toString()
+                                customTlsPort = tls.toString()
+                                manager.updateSettings({ s ->
+                                    s.copy(
+                                        customTurn = s.customTurn.copy(
+                                            enabled = customTurnEnabled,
+                                            urls = parsedUrls,
+                                            username = customTurnUser.trim(),
+                                            credential = customTurnPass,
+                                            udpPort = udp,
+                                            tcpPort = tcp,
+                                            tlsPort = tls,
+                                        ),
+                                    )
+                                })
+                                manager.showToast("已加密保存自建 coturn 配置")
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("保存自建 coturn 配置", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
+            // 4. One-Click v5 Network Diagnostics
+            item {
+                StrataSectionLabel("一键 v5 网络诊断")
+                Spacer(Modifier.height(6.dp))
+                StrataCard(cornerRadius = 18.dp) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column {
+                                Text("一键 v5 网络诊断", fontWeight = FontWeight.Bold, fontSize = 15.5.sp, color = p.textPrimary)
+                                Text("NAT 类型、IPv6、USB、STUN 与双路中继连通体检", fontSize = 12.sp, color = p.textSecondary)
+                            }
+                            Icon(Icons.Rounded.NetworkCheck, contentDescription = null, tint = p.cyan)
+                        }
+
+                        Button(
+                            onClick = { manager.runDiagnostics() },
+                            enabled = !diagRunning,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            if (diagRunning) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
+                                Spacer(Modifier.width(8.dp))
+                                Text("正在检测 STUN / IPv6 / USB / TURN…")
+                            } else {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("一键开始网络诊断（大白话报告）")
+                            }
+                        }
+
+                        diagReport?.let { rep ->
+                            DiagReportCard(rep)
+                        }
+                    }
+                }
+            }
+
+            // 5. Collapsible Signaling & TURN Caveats
+            item {
+                StrataCard(cornerRadius = 18.dp) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showNetworkCaveats = !showNetworkCaveats },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "信令中心 & TURN 中继使用前必读 / 常见坑点",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = p.brand,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(
+                                if (showNetworkCaveats) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = p.brand,
+                            )
+                        }
+                        AnimatedVisibility(visible = showNetworkCaveats) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(p.surface2)
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
+                                Text("1. 默认公共信令 (EMQX)：零配置即用，但受公共服务器可用性与高峰期波动影响。", fontSize = 12.sp, color = p.textPrimary, lineHeight = 17.sp)
+                                Text(
+                                    "2. 自建 Cloudflare Worker 私人信令：国内直连 *.workers.dev 极易被阻断（TLS 重置），国内使用务必在 Cloudflare 绑定自定义域名；且同一设备空间内的全部设备（电脑/iOS/Android）必须填写完全一致的 Worker 地址，否则互相看不到在线状态。",
+                                    fontSize = 12.sp,
+                                    color = p.textPrimary,
+                                    lineHeight = 17.sp,
+                                )
+                                Text(
+                                    "3. 无 TURN 纯 P2P 直连：完全免费、延迟最低，支持家用宽带 ↔ 5G 穿透；但双端均为严格对称 NAT（如校园网/公司内网 ↔ 5G）时无法直连，必须配置 TURN 中继。",
+                                    fontSize = 12.sp,
+                                    color = p.textPrimary,
+                                    lineHeight = 17.sp,
+                                )
+                                Text(
+                                    "4. Cloudflare Calls TURN vs 自建国内 coturn：Cloudflare 每月免费 1TB 但节点在海外、走中继延迟较高；追求低延迟中继需自建国内 VPS coturn。",
+                                    fontSize = 12.sp,
+                                    color = p.textPrimary,
+                                    lineHeight = 17.sp,
+                                )
+                                Text(
+                                    "5. 隐私幕布边界提示：Windows UAC 管理员提权弹窗位于系统安全桌面，应用级隐私幕布无法遮挡 UAC 弹窗。",
+                                    fontSize = 12.sp,
+                                    color = p.textSecondary,
+                                    lineHeight = 17.sp,
+                                )
+                            }
+                        }
                     }
                 }
             }

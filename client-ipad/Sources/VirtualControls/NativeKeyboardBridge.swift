@@ -13,19 +13,23 @@ enum ActiveKeyboardMode: Equatable {
 /// committed text, Backspace, Enter, and modifier+key combos straight to Windows with 0ms relay!
 struct NativeKeyboardBridgeView: UIViewRepresentable {
     @Binding var mode: ActiveKeyboardMode
+    @ObservedObject var previewState: KeyboardInputPreviewState
     let sendInput: ([InputEvent]) -> Void
     let onSendClipboard: () -> Void
     let onSendCtrlAltDel: () -> Void
     let onKeyboardHeightChanged: (CGFloat) -> Void
+    var onSendPreviewText: (String) -> Void = { _ in }
 
     func makeUIView(context: Context) -> ZeroLatencyImeHostView {
         ZeroLatencyImeHostView()
     }
 
     func updateUIView(_ uiView: ZeroLatencyImeHostView, context: Context) {
+        uiView.previewState = previewState
         uiView.sendInput = sendInput
         uiView.onSendClipboard = onSendClipboard
         uiView.onSendCtrlAltDel = onSendCtrlAltDel
+        uiView.onSendPreviewText = onSendPreviewText
         uiView.onSwitchToPcKeyboard = {
             mode = .pcFull
         }
@@ -35,14 +39,16 @@ struct NativeKeyboardBridgeView: UIViewRepresentable {
             }
         }
         uiView.onKeyboardHeightChanged = onKeyboardHeightChanged
-        uiView.setNativeKeyboardActive(mode == .nativeIme)
+        uiView.setNativeKeyboardActive(mode == .nativeIme, suspendFocus: previewState.isDraftFieldFocused)
     }
 }
 
 final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
+    weak var previewState: KeyboardInputPreviewState?
     var sendInput: (([InputEvent]) -> Void)?
     var onSendClipboard: (() -> Void)?
     var onSendCtrlAltDel: (() -> Void)?
+    var onSendPreviewText: ((String) -> Void)?
     var onSwitchToPcKeyboard: (() -> Void)?
     var onDismissKeyboard: (() -> Void)?
     var onKeyboardHeightChanged: ((CGFloat) -> Void)?
@@ -80,7 +86,12 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         }
         textView.onUnmarkedBackspace = { [weak self] in
             guard let self = self, self.wantsNativeKeyboard else { return }
-            self.sendHardwareKey(scancode: 0x0E, extended: false)
+            if self.previewState?.inputMode == .preview, self.previewState?.draftText.isEmpty == false {
+                self.previewState?.backspaceDraft()
+            } else {
+                self.sendHardwareKey(scancode: 0x0E, extended: false)
+                self.previewState?.backspaceCommittedEcho()
+            }
         }
         textView.inputAccessoryView = buildAccessoryToolbar()
         addSubview(textView)
@@ -97,16 +108,18 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         releaseAllStickyModifiers()
     }
 
-    func setNativeKeyboardActive(_ active: Bool) {
+    func setNativeKeyboardActive(_ active: Bool, suspendFocus: Bool = false) {
         if wantsNativeKeyboard != active {
             wantsNativeKeyboard = active
             focusRevision += 1
         }
         let revision = focusRevision
         if active {
-            if !textView.isFirstResponder {
+            if !suspendFocus && !textView.isFirstResponder {
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.focusRevision == revision,
+                          self.wantsNativeKeyboard,
+                          self.previewState?.isDraftFieldFocused != true,
                           !self.textView.isFirstResponder else { return }
                     self.textView.becomeFirstResponder()
                 }
@@ -146,6 +159,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         let revision = focusRevision
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.focusRevision == revision else { return }
+            self.previewState?.resetOnKeyboardDismiss()
             self.onKeyboardHeightChanged?(0)
         }
     }
@@ -153,8 +167,18 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
     // MARK: - UITextViewDelegate (Zero-Delay Commit + Chinese Pinyin Safe)
 
     func textViewDidChange(_ textView: UITextView) {
-        guard wantsNativeKeyboard, !isFlushing, !flushScheduled,
-              textView.markedTextRange == nil else { return }
+        guard wantsNativeKeyboard, !isFlushing else { return }
+        if let marked = textView.markedTextRange {
+            let composing = textView.text(in: marked) ?? ""
+            if previewState?.composingText != composing {
+                previewState?.composingText = composing
+            }
+            return
+        }
+        if previewState?.composingText.isEmpty == false {
+            previewState?.composingText = ""
+        }
+        guard !flushScheduled else { return }
         flushScheduled = true
         let revision = focusRevision
         DispatchQueue.main.async { [weak self, weak textView] in
@@ -165,20 +189,39 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
             self.isFlushing = true
             textView.text = ""
             self.isFlushing = false
-            self.dispatchCommittedText(committed)
+            self.previewState?.composingText = ""
+            if self.previewState?.inputMode == .preview {
+                if committed == "\n" {
+                    if let draft = self.previewState?.draftText, !draft.isEmpty {
+                        self.previewState?.draftText = ""
+                        self.previewState?.appendCommittedEcho(draft)
+                        self.onSendPreviewText?(draft)
+                    } else {
+                        self.sendHardwareKey(scancode: 0x1C, extended: false)
+                    }
+                } else {
+                    self.previewState?.appendDraft(committed)
+                }
+            } else {
+                let sentAsShortcut = self.dispatchCommittedText(committed)
+                if !sentAsShortcut {
+                    self.previewState?.appendCommittedEcho(committed)
+                }
+            }
         }
     }
 
-    private func dispatchCommittedText(_ text: String) {
+    @discardableResult
+    private func dispatchCommittedText(_ text: String) -> Bool {
         if text == "\n" {
             sendHardwareKey(scancode: 0x1C, extended: false)
             releaseStickyAfterComboIfNeeded()
-            return
+            return false
         }
         if text == "\t" {
             sendHardwareKey(scancode: 0x0F, extended: false)
             releaseStickyAfterComboIfNeeded()
-            return
+            return false
         }
 
         // If Ctrl / Alt / Win sticky modifier is armed and user tapped a single ASCII key (e.g. Ctrl + C),
@@ -188,7 +231,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
            let sc = Self.asciiScancodeMap[ascii] {
             sendHardwareKey(scancode: sc, extended: false)
             releaseStickyAfterComboIfNeeded()
-            return
+            return true
         }
 
         releaseAllStickyModifiers()
@@ -200,6 +243,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
             }
         }
         releaseStickyAfterComboIfNeeded()
+        return false
     }
 
     private func sendHardwareKey(scancode: UInt16, extended: Bool) {
@@ -300,6 +344,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         let pcBtn = makeKeyButton(title: "PC全键盘", bg: UIColor(red: 0.16, green: 0.50, blue: 1.0, alpha: 0.42)) { [weak self] in
             StrataHaptics.light()
             self?.releaseAllStickyModifiers()
+            self?.previewState?.isDraftFieldFocused = false
             self?.textView.resignFirstResponder()
             self?.onSwitchToPcKeyboard?()
         }
@@ -393,6 +438,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         let hideBtn = makeKeyButton(title: "收起", bg: UIColor.white.withAlphaComponent(0.18)) { [weak self] in
             StrataHaptics.light()
             self?.releaseAllStickyModifiers()
+            self?.previewState?.resetOnKeyboardDismiss()
             self?.textView.resignFirstResponder()
             self?.onDismissKeyboard?()
         }

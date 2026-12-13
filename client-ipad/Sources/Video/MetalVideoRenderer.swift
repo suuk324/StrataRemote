@@ -101,6 +101,19 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     var panOffset: SIMD2<Float> = .zero { didSet { markDirty() } }
     private(set) var renderedKeyboardShiftNdcY: Float = 0
     var keyboardShiftNdcY: Float = 0.0 { didSet { markDirty() } }
+    private var targetKeyboardShiftNdcY: Float = 0.0
+
+    func setKeyboardShiftTarget(_ target: Float, animated: Bool = true) {
+        let clamped = max(0.0, min(2.0, target))
+        targetKeyboardShiftNdcY = clamped
+        if !animated {
+            if abs(keyboardShiftNdcY - clamped) > 0.0005 {
+                keyboardShiftNdcY = clamped
+            }
+        } else if abs(keyboardShiftNdcY - clamped) > 0.0005 {
+            markDirty()
+        }
+    }
     var fillScreen: Bool = false { didSet { markDirty() } }
     private var usesSmoothPacing = false
     var smoothPacing: Bool {
@@ -154,11 +167,13 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         self.mtkView = mtkView
         self.ciContext = CIContext(mtlDevice: dev)
 
-        if UIScreen.main.potentialEDRHeadroom > 1.08,
-           let metalLayer = mtkView.layer as? CAMetalLayer {
-            mtkView.colorPixelFormat = .rgba16Float
-            metalLayer.wantsExtendedDynamicRangeContent = false
-            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedSRGB)
+        if let metalLayer = mtkView.layer as? CAMetalLayer {
+            metalLayer.maximumDrawableCount = 2
+            if UIScreen.main.potentialEDRHeadroom > 1.08 {
+                mtkView.colorPixelFormat = .rgba16Float
+                metalLayer.wantsExtendedDynamicRangeContent = false
+                metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedSRGB)
+            }
         }
 
         let desc = MTLRenderPipelineDescriptor()
@@ -419,6 +434,12 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
     @objc fileprivate func onDisplayLinkTick() {
         let now = CACurrentMediaTime()
+        let shiftDiff = targetKeyboardShiftNdcY - keyboardShiftNdcY
+        if abs(shiftDiff) > 0.0005 {
+            keyboardShiftNdcY = abs(shiftDiff) < 0.004
+                ? targetKeyboardShiftNdcY
+                : (keyboardShiftNdcY + shiftDiff * 0.34)
+        }
         lock.lock()
         if usesSmoothPacing, let next = pendingSmoothFrame {
             let frameDue = now - lastPresentedTime >= expectedFrameInterval * 0.65

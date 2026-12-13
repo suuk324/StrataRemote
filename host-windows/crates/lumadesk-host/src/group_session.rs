@@ -162,6 +162,26 @@ pub fn pacer_rate_kbps(route: Route, encoder_kbps: u32) -> u32 {
     }
 }
 
+pub fn initial_route_bitrate(route: Route, limit: u32) -> u32 {
+    let limit = limit.clamp(500, 50_000);
+    match route {
+        Route::Lan => limit,
+        Route::Wan => limit.min(16_000),
+        Route::Relay => limit.min(10_000),
+    }
+}
+
+pub fn aimd_adjust_interval(loss_pct: f64, consecutive_rfi_periods: u64) -> Duration {
+    if loss_pct >= 4.0
+        || consecutive_rfi_periods >= 2
+        || (loss_pct < 0.5 && consecutive_rfi_periods == 0)
+    {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_millis(1_500)
+    }
+}
+
 pub fn compute_aimd_bitrate(
     current: u32,
     limit: u32,
@@ -322,8 +342,8 @@ impl HostSession {
             }
             Control::Sources => self.capture_command(CaptureCommand::Sources),
             Control::Input { events } => self.input(events),
-            Control::InputKeepalive => self.capture_command(CaptureCommand::InputKeepalive),
-            Control::ReleaseInput => self.capture_command(CaptureCommand::Release),
+            Control::InputKeepalive => self.input_keepalive(),
+            Control::ReleaseInput => self.release_input(),
             Control::SetClipboard { text } if text.len() <= 131_072 => {
                 *self.last_remote_clip.lock().unwrap() = text.clone();
                 if self.mode == StreamMode::Headless && server.store.settings().allow_clipboard {
@@ -372,12 +392,15 @@ impl HostSession {
                     let next_limit = kbps.clamp(500, 50_000);
                     let limit_changed = next_limit != self.bitrate_limit;
                     self.bitrate_limit = next_limit;
-                    self.effective_bitrate = if self.current_route == Route::Lan {
-                        self.bitrate_limit
-                    } else if limit_changed {
-                        self.bitrate_limit.min(self.effective_bitrate.max(12_000))
-                    } else {
-                        self.effective_bitrate.min(self.bitrate_limit)
+                    self.effective_bitrate = match self.current_route {
+                        Route::Lan => self.bitrate_limit,
+                        Route::Wan if limit_changed => {
+                            self.bitrate_limit.min(self.effective_bitrate.max(16_000))
+                        }
+                        Route::Relay if limit_changed => {
+                            self.bitrate_limit.min(self.effective_bitrate.max(10_000))
+                        }
+                        _ => self.effective_bitrate.min(self.bitrate_limit),
                     };
                     if limit_changed {
                         self.last_aimd_adjust = Instant::now();
@@ -1077,7 +1100,21 @@ impl HostSession {
 
     fn input(&self, events: Vec<InputEvent>) {
         if events.len() <= 64 {
-            self.capture_command(CaptureCommand::Input(events));
+            if let Some(capture) = &self.capture {
+                capture.send_input(events);
+            }
+        }
+    }
+
+    fn input_keepalive(&self) {
+        if let Some(capture) = &self.capture {
+            capture.input_keepalive();
+        }
+    }
+
+    fn release_input(&self) {
+        if let Some(capture) = &self.capture {
+            capture.release_input();
         }
     }
 
@@ -1129,11 +1166,7 @@ impl HostSession {
             self.consecutive_rfi_periods = 0;
         }
         let loss_pct = report.loss_pct.unwrap_or(0.0);
-        let min_interval = if loss_pct >= 4.0 || self.consecutive_rfi_periods >= 2 {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_millis(1_500)
-        };
+        let min_interval = aimd_adjust_interval(loss_pct, self.consecutive_rfi_periods);
         if now.duration_since(self.last_aimd_adjust) < min_interval {
             return;
         }
@@ -1269,5 +1302,23 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn v5_1_2_wan_initial_bitrate_and_clean_aimd_interval() {
+        assert_eq!(initial_route_bitrate(Route::Lan, 50_000), 50_000);
+        assert_eq!(initial_route_bitrate(Route::Wan, 50_000), 16_000);
+        assert_eq!(initial_route_bitrate(Route::Wan, 10_000), 10_000);
+        assert_eq!(initial_route_bitrate(Route::Relay, 50_000), 10_000);
+
+        // Clean link (loss < 0.5%, 0 consecutive RFI) ramps every 1000ms.
+        assert_eq!(aimd_adjust_interval(0.0, 0), Duration::from_secs(1));
+        assert_eq!(aimd_adjust_interval(0.49, 0), Duration::from_secs(1));
+        // Mild loss (0.5%..4%) or 1 transient RFI holds at 1500ms.
+        assert_eq!(aimd_adjust_interval(0.5, 0), Duration::from_millis(1_500));
+        assert_eq!(aimd_adjust_interval(0.0, 1), Duration::from_millis(1_500));
+        // Heavy loss or >=2 RFI cuts every 1000ms.
+        assert_eq!(aimd_adjust_interval(4.0, 0), Duration::from_secs(1));
+        assert_eq!(aimd_adjust_interval(0.0, 2), Duration::from_secs(1));
     }
 }

@@ -611,6 +611,7 @@ data class HostAppItem(
     val id: String,
     val name: String,
     val path: String = "",
+    val iconPngB64: String? = null,
 )
 
 data class FileEntryItem(
@@ -621,46 +622,107 @@ data class FileEntryItem(
     val modifiedAt: String = "",
 )
 
+data class FileTransferHistoryItem(
+    val id: String,
+    val name: String,
+    val isUpload: Boolean,
+    val totalBytes: Long,
+    val completed: Boolean,
+    val savedLocalPath: String? = null,
+    val error: String? = null,
+    val timestampMs: Long = System.currentTimeMillis(),
+)
+
+object MacAddressValidator {
+    fun normalizeOrNull(raw: String): String? {
+        val hex = raw.trim().replace(":", "").replace("-", "").replace(".", "").uppercase()
+        if (hex.length != 12 || !hex.all { it in '0'..'9' || it in 'A'..'F' }) return null
+        return hex.chunked(2).joinToString(":")
+    }
+}
+
 data class CustomTurnConfig(
     val enabled: Boolean = false,
     val urls: List<String> = emptyList(),
     val username: String = "",
     val credential: String = "",
+    val udpPort: Int = 3478,
+    val tcpPort: Int = 3478,
+    val tlsPort: Int = 443,
 ) {
     fun toTurnNodeJson(): JSONObject? {
         if (!enabled || urls.isEmpty() || username.isBlank() || credential.isBlank()) return null
         val firstRaw = urls.first().trim()
-        val noScheme = firstRaw.removePrefix("turns:").removePrefix("turn:").trim()
+        val noScheme = firstRaw
+            .removePrefix("turns://")
+            .removePrefix("turn://")
+            .removePrefix("turns:")
+            .removePrefix("turn:")
+            .trim()
         val hostPort = noScheme.substringBefore('?').trim()
         val host: String
-        val port: Int?
+        val explicitPort: Int?
         if (hostPort.startsWith("[")) {
             host = hostPort.substringAfter('[').substringBefore(']')
-            port = hostPort.substringAfter("]:", "").toIntOrNull()
+            explicitPort = hostPort.substringAfter("]:", "").toIntOrNull()
         } else if (hostPort.contains(':')) {
             host = hostPort.substringBefore(':')
-            port = hostPort.substringAfter(':').toIntOrNull()
+            explicitPort = hostPort.substringAfter(':').toIntOrNull()
         } else {
             host = hostPort
-            port = null
+            explicitPort = null
         }
         if (host.isEmpty()) return null
-        val isTls = firstRaw.startsWith("turns:", ignoreCase = true) || port == 443 || port == 5349
+        val isTls = firstRaw.startsWith("turns:", ignoreCase = true) || explicitPort == 443 || explicitPort == 5349
+        val resolvedUdp = if (udpPort != 3478 || explicitPort == null || isTls) udpPort.coerceIn(1, 65535) else explicitPort
+        val resolvedTcp = if (tcpPort != 3478 || explicitPort == null || isTls) tcpPort.coerceIn(1, 65535) else explicitPort
+        val resolvedTls = if (tlsPort != 443 || !isTls || explicitPort == null) tlsPort.coerceIn(1, 65535) else explicitPort
         return JSONObject().apply {
             put("host", host)
             put("username", username.trim())
             put("credential", credential)
-            put("udp_port", if (isTls) 3478 else (port ?: 3478))
-            put("tcp_port", if (isTls) 3478 else (port ?: 3478))
-            put("tls_port", if (isTls) (port ?: 443) else 443)
+            put("udp_port", resolvedUdp)
+            put("tcp_port", resolvedTcp)
+            put("tls_port", resolvedTls)
         }
     }
 
-    fun toTurnJson(): String? {
-        val node = toTurnNodeJson() ?: return null
+    fun toTurnJson(cloudflare: CloudflareTurnConfig? = null): String? {
+        val customNode = toTurnNodeJson()
+        val cfNode = cloudflare?.toTurnNodeJson()
+        if (customNode == null && cfNode == null) return null
         return JSONObject().apply {
-            put("custom", node)
+            customNode?.let { put("custom", it) }
+            cfNode?.let { put("cloudflare", it) }
         }.toString()
+    }
+}
+
+data class CloudflareTurnConfig(
+    val enabled: Boolean = false,
+    val host: String = "turn.cloudflare.com",
+    val username: String = "",
+    val credential: String = "",
+) {
+    fun toTurnNodeJson(): JSONObject? {
+        if (!enabled || host.isBlank() || username.isBlank() || credential.isBlank()) return null
+        val cleanedHost = host.trim()
+            .removePrefix("turns://")
+            .removePrefix("turn://")
+            .removePrefix("turns:")
+            .removePrefix("turn:")
+            .substringBefore(':')
+            .substringBefore('?')
+            .trim()
+        if (cleanedHost.isEmpty()) return null
+        return JSONObject().apply {
+            put("host", cleanedHost)
+            put("username", username.trim())
+            put("credential", credential)
+            put("udp_port", 3478)
+            put("tcp_port", 3478)
+            put("tls_port", 443)
+        }
     }
 }
 
@@ -697,6 +759,25 @@ enum class ScenePreset(
     GAME_120("game_120hz", "游戏 120Hz", "极速低延迟 · 35Mbps", 120, 35_000, "hevc", false, false, 0, 0),
     CELLULAR_5G("5g_saver", "5G 省流", "稳定流畅 · 4.5Mbps 720p", 30, 4_500, "h264", false, false, 1280, 720),
     HDR_CINEMA("hdr_cinema", "HDR 观影", "10-bit BT.2020 · 25Mbps", 60, 25_000, "hevc", false, true, 0, 0);
+}
+
+enum class QualityPreset(
+    val id: String,
+    val label: String,
+    val resolutionLabel: String,
+    val width: Int,
+    val height: Int,
+    val defaultBitrateKbps: Int,
+) {
+    FLUENT("fluent", "流畅", "720p", 1280, 720, 4_000),
+    HD("hd", "高清", "1080p", 1920, 1080, 10_000),
+    UHD("uhd", "超清", "1080p+", 1920, 1080, 18_000),
+    BLURAY("bluray", "蓝光", "2K", 2560, 1440, 30_000),
+    ORIGINAL("original", "原画", "原始分辨率", 0, 0, 45_000);
+
+    companion object {
+        fun fromId(id: String): QualityPreset = entries.firstOrNull { it.id == id } ?: HD
+    }
 }
 
 fun routeDisplayLabel(raw: String): String {

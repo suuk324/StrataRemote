@@ -194,6 +194,7 @@ pub struct PlayerLiveState {
     pub local_audio_muted: bool,
     pub privacy_mode: String,
     pub fullscreen: bool,
+    pub windowed_capture_system_keys: bool,
     pub scene_preset: String,
     pub capture_window_hwnd: Option<String>,
     pub capabilities: Option<Value>,
@@ -211,6 +212,7 @@ pub enum PlayerUiNotification {
     StateChanged,
     RevealBar,
     HideBar,
+    ToggleFullscreen,
     EmergencyReleased,
     Disconnected(String),
 }
@@ -276,6 +278,8 @@ pub struct PlayerSessionHandle {
     render_queue: Arc<(Mutex<RenderQueue>, Condvar)>,
     viewport: Arc<Mutex<VideoViewport>>,
     relative_mouse: Arc<AtomicBool>,
+    fullscreen: Arc<AtomicBool>,
+    windowed_capture_system_keys: Arc<AtomicBool>,
     ignore_clip_seq: Arc<AtomicU32>,
     child_hwnd_raw: AtomicIsize,
     on_notify: Arc<dyn Fn(PlayerUiNotification) + Send + Sync>,
@@ -320,6 +324,8 @@ impl PlayerSessionHandle {
         ));
         let viewport = Arc::new(Mutex::new(VideoViewport::default()));
         let relative_mouse = Arc::new(AtomicBool::new(false));
+        let fullscreen = Arc::new(AtomicBool::new(false));
+        let windowed_capture_system_keys = Arc::new(AtomicBool::new(false));
         let ignore_clip_seq = Arc::new(AtomicU32::new(0));
         let audio_playback = Arc::new(Mutex::new(AudioPlayback::start(false).ok()));
         let disconnect_requested = Arc::new(AtomicBool::new(false));
@@ -330,6 +336,8 @@ impl PlayerSessionHandle {
             render_queue: render_queue.clone(),
             viewport: viewport.clone(),
             relative_mouse: relative_mouse.clone(),
+            fullscreen,
+            windowed_capture_system_keys,
             ignore_clip_seq,
             child_hwnd_raw: AtomicIsize::new(0),
             on_notify: on_notify.clone(),
@@ -490,20 +498,42 @@ impl PlayerSessionHandle {
         if raw != 0 {
             crate::input::clip_cursor_to_hwnd(HWND(raw as *mut _), rel);
         }
+        (self.on_notify)(PlayerUiNotification::StateChanged);
+    }
+
+    pub fn capture_system_keys_enabled(&self) -> bool {
+        self.fullscreen.load(Ordering::Acquire)
+            || self.windowed_capture_system_keys.load(Ordering::Acquire)
+    }
+
+    pub fn set_windowed_capture_system_keys(&self, enabled: bool) {
+        self.windowed_capture_system_keys
+            .store(enabled, Ordering::Release);
+        self.state.lock().unwrap().windowed_capture_system_keys = enabled;
+        crate::input::set_hook_capture_system_keys(self.capture_system_keys_enabled());
+        (self.on_notify)(PlayerUiNotification::StateChanged);
     }
 
     pub fn focus_surface(&self) {
         let raw = self.child_hwnd_raw.load(Ordering::Acquire);
         if raw != 0 {
+            let hwnd = HWND(raw as *mut _);
             unsafe {
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(HWND(raw as *mut _));
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
             }
-            set_hook_active(true, true);
+            set_hook_active(true, self.capture_system_keys_enabled());
+            if self.relative_mouse.load(Ordering::Acquire) {
+                crate::input::set_hook_relative_mouse(true);
+                crate::input::clip_cursor_to_hwnd(hwnd, true);
+            }
         }
     }
 
     pub fn set_fullscreen_state(&self, fs: bool) {
+        self.fullscreen.store(fs, Ordering::Release);
         self.state.lock().unwrap().fullscreen = fs;
+        crate::input::set_hook_capture_system_keys(self.capture_system_keys_enabled());
+        (self.on_notify)(PlayerUiNotification::StateChanged);
     }
 
     pub fn set_hud_enabled(&self, enabled: bool) {
@@ -625,6 +655,18 @@ impl InputSink for PlayerSessionHandle {
         (self.on_notify)(PlayerUiNotification::RevealBar);
     }
 
+    fn on_reveal_bar_unlock_cursor(&self, events: Vec<InputEvent>) {
+        if !events.is_empty() {
+            let _ = self.cmd_tx.send(TransportCommand::SendInput(events));
+        }
+        self.send_control(json!({"type": "release_input"}));
+        (self.on_notify)(PlayerUiNotification::RevealBar);
+    }
+
+    fn on_toggle_fullscreen(&self) {
+        (self.on_notify)(PlayerUiNotification::ToggleFullscreen);
+    }
+
     fn on_focus_lost_release(&self, events: Vec<InputEvent>) {
         if !events.is_empty() {
             let _ = self.cmd_tx.send(TransportCommand::SendInput(events));
@@ -673,6 +715,10 @@ impl PlayerWindowCallbacks for PlayerSessionHandle {
 
     fn relative_mouse_enabled(&self) -> bool {
         self.relative_mouse.load(Ordering::Acquire)
+    }
+
+    fn capture_system_keys_enabled(&self) -> bool {
+        self.capture_system_keys_enabled()
     }
 }
 

@@ -1,6 +1,7 @@
 import CoreMedia
 import CoreVideo
 import Foundation
+import os
 import QuartzCore
 import UIKit
 import VideoToolbox
@@ -22,12 +23,25 @@ final class HardwareVideoDecoder {
     private var cachedSps: Data?
     private var cachedPps: Data?
 
-    var onDecodedFrame: ((CVPixelBuffer, Double, Bool, Bool, UInt64) -> Void)?
+    private var _onDecodedFrame: ((CVPixelBuffer, Double, Bool, Bool, UInt64) -> Void)?
+    var onDecodedFrame: ((CVPixelBuffer, Double, Bool, Bool, UInt64) -> Void)? {
+        get {
+            os_unfair_lock_lock(stateLock)
+            defer { os_unfair_lock_unlock(stateLock) }
+            return _onDecodedFrame
+        }
+        set {
+            os_unfair_lock_lock(stateLock)
+            _onDecodedFrame = newValue
+            os_unfair_lock_unlock(stateLock)
+        }
+    }
     var onSampleBuffer: ((CMSampleBuffer, Bool) -> Void)?
     var onDecodeError: (() -> Void)?
     var onYuv444Fallback: (() -> Void)?
 
     private let decodeQueue = DispatchQueue(label: "com.lumadesk.vtdecode", qos: .userInteractive)
+    private let stateLock: UnsafeMutablePointer<os_unfair_lock>
     private var foregroundObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
     private var inlineDecodingSuspended = false
@@ -43,6 +57,8 @@ final class HardwareVideoDecoder {
     private static let keyframeRetryIntervals: [CFTimeInterval] = [0.65, 1.1, 1.8]
 
     init() {
+        self.stateLock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        self.stateLock.initialize(to: os_unfair_lock())
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -59,15 +75,19 @@ final class HardwareVideoDecoder {
         if let observer = foregroundObserver { NotificationCenter.default.removeObserver(observer) }
         if let observer = backgroundObserver { NotificationCenter.default.removeObserver(observer) }
         if let decoder = session { VTDecompressionSessionInvalidate(decoder) }
+        stateLock.deinitialize(count: 1)
+        stateLock.deallocate()
     }
 
     private func resetInlineDecoder() {
+        os_unfair_lock_lock(stateLock)
         decoderGeneration &+= 1
         consecutiveDecodeErrors = 0
         consecutiveSilentDrops = 0
         lastKeyframeRequestAt = 0
         keyframeRetryStep = 0
         stallStartAt = 0
+        os_unfair_lock_unlock(stateLock)
         if let decoder = session { VTDecompressionSessionInvalidate(decoder) }
         session = nil
         needsKeyframe = true
@@ -75,15 +95,24 @@ final class HardwareVideoDecoder {
 
     private func setInlineDecodingSuspended(_ suspended: Bool) {
         decodeQueue.async { [weak self] in
-            guard let self = self, self.inlineDecodingSuspended != suspended else { return }
-            self.inlineDecodingSuspended = suspended
+            guard let self = self else { return }
+            os_unfair_lock_lock(self.stateLock)
+            let changed = self.inlineDecodingSuspended != suspended
+            if changed {
+                self.inlineDecodingSuspended = suspended
+            }
+            os_unfair_lock_unlock(self.stateLock)
+            guard changed else { return }
             self.resetInlineDecoder()
             if !suspended { self.requestKeyframeForRecovery() }
         }
     }
 
     private func recoverInlineDecoder(generation: UInt64) {
-        guard decoderGeneration == generation, !inlineDecodingSuspended else { return }
+        os_unfair_lock_lock(stateLock)
+        let active = (decoderGeneration == generation && !inlineDecodingSuspended)
+        os_unfair_lock_unlock(stateLock)
+        guard active else { return }
         resetInlineDecoder()
         requestKeyframeForRecovery()
     }
@@ -97,27 +126,40 @@ final class HardwareVideoDecoder {
     }
 
     private func requestKeyframeForRecovery() {
+        os_unfair_lock_lock(stateLock)
         lastKeyframeRequestAt = CACurrentMediaTime()
+        os_unfair_lock_unlock(stateLock)
         onDecodeError?()
     }
 
     private func maybeRetryKeyframeRequest() {
-        guard !inlineDecodingSuspended else { return }
         let now = CACurrentMediaTime()
+        os_unfair_lock_lock(stateLock)
+        guard !inlineDecodingSuspended else {
+            os_unfair_lock_unlock(stateLock)
+            return
+        }
         let interval = Self.keyframeRetryIntervals[min(keyframeRetryStep, Self.keyframeRetryIntervals.count - 1)]
-        if lastKeyframeRequestAt == 0 || (now - lastKeyframeRequestAt) >= interval {
+        let shouldRequest = (lastKeyframeRequestAt == 0 || (now - lastKeyframeRequestAt) >= interval)
+        if shouldRequest {
             lastKeyframeRequestAt = now
             if keyframeRetryStep + 1 < Self.keyframeRetryIntervals.count {
                 keyframeRetryStep += 1
             }
+        }
+        os_unfair_lock_unlock(stateLock)
+        if shouldRequest {
             onDecodeError?()
         }
     }
 
     private func handleDecodeFailure() {
         needsKeyframe = true
+        os_unfair_lock_lock(stateLock)
         consecutiveDecodeErrors += 1
-        if consecutiveDecodeErrors >= 2 { resetInlineDecoder() }
+        let shouldReset = consecutiveDecodeErrors >= 2
+        os_unfair_lock_unlock(stateLock)
+        if shouldReset { resetInlineDecoder() }
         requestKeyframeForRecovery()
     }
 
@@ -296,7 +338,15 @@ final class HardwareVideoDecoder {
             tap(sb, isIdrFrame)
         }
 
-        guard !inlineDecodingSuspended else { return }
+        os_unfair_lock_lock(stateLock)
+        let suspended = inlineDecodingSuspended
+        if isIdrFrame {
+            keyframeRetryStep = 0
+            lastKeyframeRequestAt = 0
+        }
+        let generation = decoderGeneration
+        os_unfair_lock_unlock(stateLock)
+        guard !suspended else { return }
         if needsKeyframe && !isIdrFrame {
             maybeRetryKeyframeRequest()
             return
@@ -307,11 +357,6 @@ final class HardwareVideoDecoder {
             return
         }
         needsKeyframe = false
-        if isIdrFrame {
-            keyframeRetryStep = 0
-            lastKeyframeRequestAt = 0
-        }
-        let generation = decoderGeneration
         var flagsOut = VTDecodeInfoFlags()
         let fullRangeCopy = isFullRange
         let hdr10Copy = isHdr10
@@ -322,8 +367,33 @@ final class HardwareVideoDecoder {
             infoFlagsOut: &flagsOut
         ) { [weak self] status, _, imageBuffer, _, _ in
             guard let self = self else { return }
+            if status == noErr, let pb = imageBuffer {
+                let now = CACurrentMediaTime()
+                os_unfair_lock_lock(self.stateLock)
+                let valid = (self.decoderGeneration == generation && !self.inlineDecodingSuspended)
+                let frameCallback = valid ? self._onDecodedFrame : nil
+                if valid {
+                    self.consecutiveDecodeErrors = 0
+                    self.consecutiveSilentDrops = 0
+                    self.keyframeRetryStep = 0
+                    self.lastKeyframeRequestAt = 0
+                    self.stallStartAt = 0
+                    self.lastDecodedOutputAt = now
+                }
+                os_unfair_lock_unlock(self.stateLock)
+                if let frameCallback {
+                    let ms = (now - t0) * 1000.0
+                    frameCallback(pb, ms, fullRangeCopy, hdr10Copy, connectionGeneration)
+                }
+                return
+            }
+
             self.decodeQueue.async { [weak self] in
-                guard let self = self, self.decoderGeneration == generation, !self.inlineDecodingSuspended else { return }
+                guard let self = self else { return }
+                os_unfair_lock_lock(self.stateLock)
+                let valid = (self.decoderGeneration == generation && !self.inlineDecodingSuspended)
+                os_unfair_lock_unlock(self.stateLock)
+                guard valid else { return }
                 if status == kVTInvalidSessionErr {
                     self.recoverInlineDecoder(generation: generation)
                 } else if status != noErr {
@@ -335,27 +405,23 @@ final class HardwareVideoDecoder {
                     } else {
                         self.handleDecodeFailure()
                     }
-                } else if let pb = imageBuffer {
-                    self.consecutiveDecodeErrors = 0
-                    self.consecutiveSilentDrops = 0
-                    self.keyframeRetryStep = 0
-                    self.lastKeyframeRequestAt = 0
-                    self.stallStartAt = 0
-                    self.lastDecodedOutputAt = CACurrentMediaTime()
-                    let ms = (CACurrentMediaTime() - t0) * 1000.0
-                    self.onDecodedFrame?(pb, ms, fullRangeCopy, hdr10Copy, connectionGeneration)
                 } else {
                     let now = CACurrentMediaTime()
+                    os_unfair_lock_lock(self.stateLock)
                     self.consecutiveSilentDrops += 1
                     if self.stallStartAt == 0 {
                         self.stallStartAt = now
                     }
-                    let stalledSinceLastOutput = self.consecutiveSilentDrops >= 2
-                        && self.lastDecodedOutputAt > 0
-                        && (now - self.lastDecodedOutputAt) >= 0.9
-                    if self.consecutiveSilentDrops >= 3
+                    let drops = self.consecutiveSilentDrops
+                    let lastOut = self.lastDecodedOutputAt
+                    let stallStart = self.stallStartAt
+                    os_unfair_lock_unlock(self.stateLock)
+                    let stalledSinceLastOutput = drops >= 2
+                        && lastOut > 0
+                        && (now - lastOut) >= 0.9
+                    if drops >= 3
                         || stalledSinceLastOutput
-                        || (now - self.stallStartAt) >= 0.9 {
+                        || (now - stallStart) >= 0.9 {
                         self.handleDecodeFailure()
                     }
                 }

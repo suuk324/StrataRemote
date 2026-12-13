@@ -19,8 +19,8 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CONTROL, VK_ESCAPE, VK_F4, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_TAB,
+    VK_BACK, VK_CONTROL, VK_ESCAPE, VK_F11, VK_F4, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_TAB,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT,
@@ -48,7 +48,10 @@ pub struct KeyboardStateMachine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookAction {
     PassThrough,
+    SwallowOnly,
     SwallowAndSend(Vec<InputEvent>),
+    ToggleFullscreen,
+    RevealBarAndUnlockCursor { events: Vec<InputEvent> },
     EmergencyRelease { events: Vec<InputEvent> },
 }
 
@@ -96,11 +99,45 @@ impl KeyboardStateMachine {
             return HookAction::EmergencyRelease { events };
         }
 
+        // Relative mouse unlock / top-bar reveal hotkey: Ctrl + Alt + Shift + B
+        const VK_B_CODE: u16 = 0x42;
+        if self.active
+            && down
+            && vk == VK_B_CODE
+            && self.is_ctrl_held()
+            && self.is_alt_held()
+            && self.is_shift_held()
+        {
+            let events = self.release_all_internal();
+            self.active = false;
+            self.relative_mouse = false;
+            return HookAction::RevealBarAndUnlockCursor { events };
+        }
+
         if !self.active {
             if !down {
                 self.pressed.remove(&vk);
                 self.swallowed_on_down.remove(&vk);
             }
+            return HookAction::PassThrough;
+        }
+
+        // Plain F11 toggles borderless fullscreen locally without forwarding to the remote host.
+        if vk == VK_F11.0 {
+            if down {
+                if !self.is_ctrl_held() && !self.is_alt_held() && !self.is_shift_held() {
+                    if self.swallowed_on_down.insert(vk) {
+                        return HookAction::ToggleFullscreen;
+                    }
+                    return HookAction::SwallowOnly;
+                }
+            } else if self.swallowed_on_down.remove(&vk) {
+                return HookAction::SwallowOnly;
+            }
+        }
+
+        if !self.capture_system_keys && (vk == VK_LWIN.0 || vk == VK_RWIN.0) {
+            self.pressed.remove(&vk);
             return HookAction::PassThrough;
         }
 
@@ -155,6 +192,10 @@ impl KeyboardStateMachine {
         if !self.active {
             return None;
         }
+        if !self.capture_system_keys && (vk == VK_LWIN.0 || vk == VK_RWIN.0) {
+            self.pressed.remove(&vk);
+            return None;
+        }
         if down {
             self.pressed.insert(vk, (scan, extended));
         } else {
@@ -194,6 +235,8 @@ impl KeyboardStateMachine {
 pub trait InputSink: Send + Sync {
     fn on_input_events(&self, events: Vec<InputEvent>);
     fn on_emergency_release(&self);
+    fn on_reveal_bar_unlock_cursor(&self, events: Vec<InputEvent>);
+    fn on_toggle_fullscreen(&self);
     fn on_focus_lost_release(&self, events: Vec<InputEvent>);
 }
 
@@ -220,6 +263,14 @@ pub fn set_hook_active(active: bool, capture_system_keys: bool) {
         .lock()
         .unwrap()
         .set_active(active, capture_system_keys);
+}
+
+pub fn set_hook_capture_system_keys(capture: bool) {
+    global_hook_ctx()
+        .state
+        .lock()
+        .unwrap()
+        .capture_system_keys = capture;
 }
 
 pub fn set_hook_relative_mouse(relative: bool) {
@@ -282,9 +333,23 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
 
         match decision {
             HookAction::PassThrough => {}
+            HookAction::SwallowOnly => return LRESULT(1),
             HookAction::SwallowAndSend(events) => {
                 if let Some(sink) = global_hook_ctx().sink.lock().unwrap().clone() {
                     sink.on_input_events(events);
+                }
+                return LRESULT(1);
+            }
+            HookAction::ToggleFullscreen => {
+                if let Some(sink) = global_hook_ctx().sink.lock().unwrap().clone() {
+                    sink.on_toggle_fullscreen();
+                }
+                return LRESULT(1);
+            }
+            HookAction::RevealBarAndUnlockCursor { events } => {
+                let _ = ClipCursor(None);
+                if let Some(sink) = global_hook_ctx().sink.lock().unwrap().clone() {
+                    sink.on_reveal_bar_unlock_cursor(events);
                 }
                 return LRESULT(1);
             }
@@ -684,5 +749,74 @@ mod tests {
             sm.handle_ll_key(VK_LWIN.0, 0x5B, LLKHF_EXTENDED.0),
             HookAction::PassThrough
         );
+    }
+
+    #[test]
+    fn windowed_mode_passes_system_hotkeys_and_f11_unlock_hotkey_work() {
+        let mut sm = KeyboardStateMachine::default();
+        // Windowed default: capture_system_keys = false
+        sm.set_active(true, false);
+
+        assert_eq!(
+            sm.handle_ll_key(VK_LWIN.0, 0x5B, LLKHF_EXTENDED.0),
+            HookAction::PassThrough
+        );
+        assert!(sm.handle_window_key(VK_LWIN.0, 0x5B, true, true).is_none());
+
+        assert_eq!(sm.handle_ll_key(VK_LMENU.0, 0x38, 0), HookAction::PassThrough);
+        assert_eq!(sm.handle_ll_key(VK_TAB.0, 0x0F, 0), HookAction::PassThrough);
+        assert_eq!(sm.handle_ll_key(VK_ESCAPE.0, 0x01, 0), HookAction::PassThrough);
+        let _ = sm.handle_ll_key(VK_LMENU.0, 0x38, LLKHF_UP.0);
+
+        // Plain F11 toggles fullscreen cleanly (repeat and key-up swallowed without re-toggling)
+        assert_eq!(sm.handle_ll_key(VK_F11.0, 0x57, 0), HookAction::ToggleFullscreen);
+        assert_eq!(sm.handle_ll_key(VK_F11.0, 0x57, 0), HookAction::SwallowOnly);
+        assert_eq!(sm.handle_ll_key(VK_F11.0, 0x57, LLKHF_UP.0), HookAction::SwallowOnly);
+
+        // Fullscreen or explicit windowed toggle intercepts Win / Alt+Tab / Alt+Esc
+        sm.set_active(true, true);
+        assert!(matches!(
+            sm.handle_ll_key(VK_LWIN.0, 0x5B, LLKHF_EXTENDED.0),
+            HookAction::SwallowAndSend(_)
+        ));
+        assert!(matches!(
+            sm.handle_ll_key(VK_LWIN.0, 0x5B, LLKHF_EXTENDED.0 | LLKHF_UP.0),
+            HookAction::SwallowAndSend(_)
+        ));
+        assert_eq!(sm.handle_ll_key(VK_LMENU.0, 0x38, 0), HookAction::PassThrough);
+        assert!(matches!(
+            sm.handle_ll_key(VK_TAB.0, 0x0F, 0),
+            HookAction::SwallowAndSend(_)
+        ));
+        assert!(matches!(
+            sm.handle_ll_key(VK_TAB.0, 0x0F, LLKHF_UP.0),
+            HookAction::SwallowAndSend(_)
+        ));
+        assert!(matches!(
+            sm.handle_ll_key(VK_ESCAPE.0, 0x01, 0),
+            HookAction::SwallowAndSend(_)
+        ));
+        assert!(matches!(
+            sm.handle_ll_key(VK_ESCAPE.0, 0x01, LLKHF_UP.0),
+            HookAction::SwallowAndSend(_)
+        ));
+        let _ = sm.handle_ll_key(VK_LMENU.0, 0x38, LLKHF_UP.0);
+
+        // Ctrl+Alt+Shift+B unlocks cursor & reveals top bar without disconnecting
+        sm.relative_mouse = true;
+        assert_eq!(sm.handle_ll_key(VK_LCONTROL.0, 0x1D, 0), HookAction::PassThrough);
+        assert_eq!(sm.handle_ll_key(VK_LMENU.0, 0x38, 0), HookAction::PassThrough);
+        assert_eq!(sm.handle_ll_key(VK_LSHIFT.0, 0x2A, 0), HookAction::PassThrough);
+        match sm.handle_ll_key(0x42, 0x30, 0) {
+            HookAction::RevealBarAndUnlockCursor { events } => {
+                assert!(!sm.active);
+                assert!(!sm.relative_mouse);
+                assert_eq!(events.len(), 3);
+                assert!(events
+                    .iter()
+                    .all(|e| matches!(e, InputEvent::KeyEvent { down: false, .. })));
+            }
+            other => panic!("expected RevealBarAndUnlockCursor, got {other:?}"),
+        }
     }
 }

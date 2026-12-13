@@ -51,6 +51,10 @@ class HardwareCursorView(context: Context) : View(context) {
     private var zoomScale = 1f
     private var panX = 0f
     private var panY = 0f
+    private var keyboardShiftPx = 0f
+    private var cursorScale = 1.65f
+
+    var onCursorNormMoved: ((Float, Float) -> Unit)? = null
 
     fun setRenderTransform(
         videoWidth: Int,
@@ -60,6 +64,8 @@ class HardwareCursorView(context: Context) : View(context) {
         panOffsetX: Float,
         panOffsetY: Float,
         shouldDisplayCursor: Boolean,
+        keyboardShift: Float = 0f,
+        userCursorScale: Float = 1.65f,
     ) {
         synchronized(lock) {
             if (videoWidth > 0) videoW = videoWidth
@@ -68,9 +74,15 @@ class HardwareCursorView(context: Context) : View(context) {
             zoomScale = zoom.coerceIn(1f, 5f)
             panX = panOffsetX
             panY = panOffsetY
+            keyboardShiftPx = keyboardShift
+            cursorScale = userCursorScale.coerceIn(0.8f, 2.4f)
             showForInputMode = shouldDisplayCursor
         }
         postInvalidateOnAnimation()
+    }
+
+    fun currentCursorNorm(): Pair<Float, Float> = synchronized(lock) {
+        (xNorm / 65535f) to (yNorm / 65535f)
     }
 
     fun applyCursorPacket(packet: CursorPacket) {
@@ -89,6 +101,7 @@ class HardwareCursorView(context: Context) : View(context) {
                     xNorm = packet.xNorm
                     yNorm = packet.yNorm
                 }
+                onCursorNormMoved?.invoke(packet.xNorm / 65535f, packet.yNorm / 65535f)
                 postInvalidateOnAnimation()
             }
             is CursorPacket.Shape -> {
@@ -134,6 +147,8 @@ class HardwareCursorView(context: Context) : View(context) {
         val zoom: Float
         val px: Float
         val py: Float
+        val kbShift: Float
+        val userScale: Float
 
         synchronized(lock) {
             drawVis = visible && showForInputMode
@@ -146,6 +161,8 @@ class HardwareCursorView(context: Context) : View(context) {
             zoom = zoomScale
             px = panX
             py = panY
+            kbShift = keyboardShiftPx
+            userScale = cursorScale
         }
         if (!drawVis) return
 
@@ -153,28 +170,31 @@ class HardwareCursorView(context: Context) : View(context) {
         val viewH = height.toFloat()
         if (viewW <= 0f || viewH <= 0f) return
 
-        val rendered = RenderedVideoViewport.computeRenderedRect(viewW, viewH, vw, vh, mode, zoom, px, py)
+        val rendered = RenderedVideoViewport.computeRenderedRect(
+            viewW, viewH, vw, vh, mode, zoom, px, py, keyboardShiftPx = kbShift,
+        )
         val screenX = rendered[0] + (xn / 65535f) * (rendered[2] - rendered[0])
         val screenY = rendered[1] + (yn / 65535f) * (rendered[3] - rendered[1])
+        val effectiveScale = (resources.displayMetrics.density / 1.5f).coerceIn(0.85f, 1.8f) * (userScale / 1.65f)
 
         if (curShape != null) {
-            val densityScale = (resources.displayMetrics.density / 1.5f).coerceIn(0.85f, 1.8f)
             drawMatrix.reset()
-            drawMatrix.postScale(densityScale, densityScale)
+            drawMatrix.postScale(effectiveScale, effectiveScale)
             drawMatrix.postTranslate(
-                screenX - curShape.hotspotX * densityScale,
-                screenY - curShape.hotspotY * densityScale,
+                screenX - curShape.hotspotX * effectiveScale,
+                screenY - curShape.hotspotY * effectiveScale,
             )
             canvas.drawBitmap(curShape.bitmap, drawMatrix, paint)
         } else {
+            val pointerScale = (userScale / 1.65f).coerceIn(0.5f, 1.6f)
             // Minimal crisp fallback pointer before initial cursor shape arrives
             paint.color = 0xFFFFFFFF.toInt()
             paint.style = Paint.Style.FILL
-            canvas.drawCircle(screenX, screenY, 5.5f, paint)
+            canvas.drawCircle(screenX, screenY, 5.5f * pointerScale, paint)
             paint.color = 0xCC111520.toInt()
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = 2f
-            canvas.drawCircle(screenX, screenY, 6f, paint)
+            canvas.drawCircle(screenX, screenY, 6f * pointerScale, paint)
         }
     }
 }

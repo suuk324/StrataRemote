@@ -16,16 +16,17 @@ use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveCli
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
-    GetWindowRect, LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, HCURSOR, HICON,
-    HMENU, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, IDC_ARROW, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOZORDER, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_INPUT,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, IsChild, LoadCursorW, RegisterClassExW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWL_STYLE,
+    GWLP_USERDATA, HCURSOR, HICON, HMENU, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, IDC_ARROW,
+    SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 use crate::input::{
@@ -130,6 +131,13 @@ pub trait PlayerWindowCallbacks: Send + Sync {
     fn on_canvas_clicked(&self);
     fn current_viewport(&self) -> VideoViewport;
     fn relative_mouse_enabled(&self) -> bool;
+    fn capture_system_keys_enabled(&self) -> bool;
+}
+
+/// Strips non-client chrome window styles so borderless fullscreen spans the full monitor cleanly.
+pub fn compute_borderless_fullscreen_style(style: isize) -> isize {
+    let strip = (WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU).0 as isize;
+    style & !strip
 }
 
 struct ChildWindowState {
@@ -187,6 +195,7 @@ impl EmbeddedD3D11Window {
             .context("CreateWindowExW for D3D11 surface failed")?
         };
 
+        let capture_sys = unsafe { (*state_ptr).callbacks.capture_system_keys_enabled() };
         unsafe {
             let _ = SetWindowPos(
                 child_hwnd,
@@ -201,7 +210,7 @@ impl EmbeddedD3D11Window {
             let _ = register_raw_mouse(child_hwnd, true);
             let _ = SetFocus(child_hwnd);
         }
-        set_hook_active(true, true);
+        set_hook_active(true, capture_sys);
 
         Ok(Self {
             parent_hwnd,
@@ -233,10 +242,28 @@ impl EmbeddedD3D11Window {
     }
 
     pub fn focus_surface(&self) {
+        let fg = unsafe { GetForegroundWindow() };
+        let is_foreground = fg == self.parent_hwnd
+            || fg == self.child_hwnd
+            || unsafe { IsChild(self.parent_hwnd, fg).as_bool() };
+        if !is_foreground {
+            return;
+        }
         unsafe {
             let _ = SetFocus(self.child_hwnd);
         }
-        set_hook_active(true, true);
+        let (capture_sys, rel) = unsafe {
+            let st = &*self.state_ptr;
+            (
+                st.callbacks.capture_system_keys_enabled(),
+                st.callbacks.relative_mouse_enabled(),
+            )
+        };
+        set_hook_active(true, capture_sys);
+        if rel {
+            set_hook_relative_mouse(true);
+            clip_cursor_to_hwnd(self.child_hwnd, true);
+        }
     }
 
     pub fn set_relative_mouse(&self, relative: bool) {
@@ -247,18 +274,23 @@ impl EmbeddedD3D11Window {
     pub fn set_fullscreen(&mut self, fullscreen: bool) -> bool {
         unsafe {
             if fullscreen && self.saved_placement.is_none() {
-                let mut rc = RECT::default();
-                let _ = GetWindowRect(self.parent_hwnd, &mut rc);
-                let style = GetWindowLongPtrW(self.parent_hwnd, GWL_STYLE);
-                let ex_style = GetWindowLongPtrW(self.parent_hwnd, GWL_EXSTYLE);
-                self.saved_placement = Some((rc, style, ex_style));
-
                 let mon = MonitorFromWindow(self.parent_hwnd, MONITOR_DEFAULTTONEAREST);
                 let mut mi = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                     ..Default::default()
                 };
                 if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    let mut rc = RECT::default();
+                    let _ = GetWindowRect(self.parent_hwnd, &mut rc);
+                    let style = GetWindowLongPtrW(self.parent_hwnd, GWL_STYLE);
+                    let ex_style = GetWindowLongPtrW(self.parent_hwnd, GWL_EXSTYLE);
+                    self.saved_placement = Some((rc, style, ex_style));
+
+                    SetWindowLongPtrW(
+                        self.parent_hwnd,
+                        GWL_STYLE,
+                        compute_borderless_fullscreen_style(style),
+                    );
                     let m = mi.rcMonitor;
                     let _ = SetWindowPos(
                         self.parent_hwnd,
@@ -267,10 +299,12 @@ impl EmbeddedD3D11Window {
                         m.top,
                         m.right - m.left,
                         m.bottom - m.top,
-                        SWP_FRAMECHANGED,
+                        SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
                     );
+                    true
+                } else {
+                    false
                 }
-                true
             } else if !fullscreen {
                 if let Some((rc, style, ex_style)) = self.saved_placement.take() {
                     SetWindowLongPtrW(self.parent_hwnd, GWL_STYLE, style);
@@ -282,7 +316,7 @@ impl EmbeddedD3D11Window {
                         rc.top,
                         rc.right - rc.left,
                         rc.bottom - rc.top,
-                        SWP_FRAMECHANGED,
+                        SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
                     );
                 }
                 false
@@ -396,7 +430,7 @@ unsafe extern "system" fn player_wnd_proc(
         }
         WM_SETFOCUS => {
             state.focused = true;
-            set_hook_active(true, true);
+            set_hook_active(true, state.callbacks.capture_system_keys_enabled());
             LRESULT(0)
         }
         WM_KILLFOCUS => {
@@ -410,7 +444,7 @@ unsafe extern "system" fn player_wnd_proc(
                 release_all_on_focus_loss();
             } else {
                 state.focused = true;
-                set_hook_active(true, true);
+                set_hook_active(true, state.callbacks.capture_system_keys_enabled());
             }
             LRESULT(0)
         }
@@ -464,7 +498,11 @@ unsafe extern "system" fn player_wnd_proc(
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let _ = SetFocus(hwnd);
-            set_hook_active(true, true);
+            set_hook_active(true, state.callbacks.capture_system_keys_enabled());
+            if state.callbacks.relative_mouse_enabled() {
+                set_hook_relative_mouse(true);
+                clip_cursor_to_hwnd(hwnd, true);
+            }
             state.callbacks.on_canvas_clicked();
             // Send abs position first when not relative so clicks land precisely
             send_abs_pos_from_lparam(state, lparam);
@@ -517,6 +555,8 @@ unsafe extern "system" fn player_wnd_proc(
             LRESULT(0)
         }
         WM_XBUTTONDOWN => {
+            let _ = SetFocus(hwnd);
+            send_abs_pos_from_lparam(state, lparam);
             let xb = ((wparam.0 >> 16) & 0xFFFF) as u16;
             let button = if xb == 2 { 5 } else { 4 };
             state
@@ -525,6 +565,7 @@ unsafe extern "system" fn player_wnd_proc(
             LRESULT(1)
         }
         WM_XBUTTONUP => {
+            send_abs_pos_from_lparam(state, lparam);
             let xb = ((wparam.0 >> 16) & 0xFFFF) as u16;
             let button = if xb == 2 { 5 } else { 4 };
             state
@@ -626,5 +667,77 @@ mod tests {
         assert!(!st.d3d_visible);
         assert!(!st.fullscreen);
         assert!(!st.bar_visible);
+    }
+
+    #[test]
+    fn borderless_fullscreen_strips_and_restores_chrome_styles() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+        struct NoopCb;
+        impl PlayerWindowCallbacks for NoopCb {
+            fn on_resized(&self, _: u32, _: u32) {}
+            fn on_input(&self, _: Vec<InputEvent>) {}
+            fn on_clipboard_updated(&self) {}
+            fn on_reveal_bar(&self) {}
+            fn on_canvas_clicked(&self) {}
+            fn current_viewport(&self) -> VideoViewport {
+                VideoViewport::default()
+            }
+            fn relative_mouse_enabled(&self) -> bool {
+                false
+            }
+            fn capture_system_keys_enabled(&self) -> bool {
+                false
+            }
+        }
+
+        let stripped = compute_borderless_fullscreen_style(WS_OVERLAPPEDWINDOW.0 as isize);
+        let chrome_mask =
+            (WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU).0 as isize;
+        assert_eq!(stripped & chrome_mask, 0);
+
+        unsafe extern "system" fn nop(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap();
+            let cls = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(nop),
+                hInstance: hinst.into(),
+                lpszClassName: w!("StrataBorderlessFsTestWnd"),
+                ..Default::default()
+            };
+            RegisterClassExW(&cls);
+            let parent = CreateWindowExW(
+                Default::default(),
+                w!("StrataBorderlessFsTestWnd"),
+                w!("BorderlessTest"),
+                WS_OVERLAPPEDWINDOW,
+                40,
+                40,
+                800,
+                600,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap();
+            let orig_style = GetWindowLongPtrW(parent, GWL_STYLE);
+            assert_ne!(orig_style & chrome_mask, 0);
+
+            let mut embed = EmbeddedD3D11Window::create(parent, Arc::new(NoopCb)).unwrap();
+            assert!(embed.set_fullscreen(true));
+            let fs_style = GetWindowLongPtrW(parent, GWL_STYLE);
+            assert_eq!(fs_style & chrome_mask, 0);
+
+            assert!(!embed.set_fullscreen(false));
+            let restored_style = GetWindowLongPtrW(parent, GWL_STYLE);
+            assert_eq!(restored_style, orig_style);
+
+            drop(embed);
+            let _ = DestroyWindow(parent);
+        }
     }
 }
