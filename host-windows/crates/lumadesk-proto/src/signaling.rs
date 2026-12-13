@@ -10,22 +10,24 @@ use sha2::{Digest, Sha256};
 use crate::crypto::{hmac_sha256, random_bytes, verify_ed25519_bytes, HostIdentity, SessionCipher};
 use crate::turn::TurnIceCredentials;
 
-pub const DEFAULT_EMQX_WSS_URL: &str = "wss://broker-cn.emqx.io:8084/mqtt";
+pub const DEFAULT_EMQX_WSS_URL: &str = "wss://broker.emqx.io:8084/mqtt";
+
+/// Dual-active default public MQTT-over-WSS brokers used when no private Cloudflare Worker
+/// is configured (`broker.emqx.io` primary + `broker.hivemq.com` active standby/failover).
+pub const DEFAULT_PUBLIC_MQTT_BROKERS: &[&str] = &[
+    DEFAULT_EMQX_WSS_URL,
+    "wss://broker.hivemq.com:8884/mqtt",
+];
 
 /// Legacy placeholder worker domains shipped in earlier releases that must be treated as empty
-/// so clients fall back to the free built-in EMQX E2EE signaling channel.
+/// so clients fall back to the free built-in public E2EE signaling channel.
 pub const LEGACY_FAKE_WORKER_HOSTS: &[&str] = &[
     "signal.strata-remote.workers.dev",
     "signal.strata.example",
     "signal.lumadesk.workers.dev",
 ];
 
-/// Trims a configured signaling worker URL and normalizes historical fake placeholder domains to `""`.
-pub fn sanitize_worker_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
+fn extract_authority_host(trimmed: &str) -> &str {
     let without_scheme = trimmed
         .split_once("://")
         .map(|(_, rest)| rest)
@@ -35,14 +37,44 @@ pub fn sanitize_worker_url(raw: &str) -> String {
         .next()
         .unwrap_or("")
         .trim();
-    let host = if authority.starts_with('[') {
+    if authority.starts_with('[') {
         authority
             .split_once(']')
             .map(|(h, _)| h.trim_start_matches('['))
             .unwrap_or(authority)
     } else {
         authority.split(':').next().unwrap_or(authority)
-    };
+    }
+}
+
+/// Normalizes empty or legacy poisoned public MQTT broker URLs (`broker-cn.emqx.io`)
+/// to [`DEFAULT_EMQX_WSS_URL`] (`wss://broker.emqx.io:8084/mqtt`).
+pub fn normalize_default_mqtt_url(url: &str) -> &str {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || extract_authority_host(trimmed).eq_ignore_ascii_case("broker-cn.emqx.io")
+    {
+        DEFAULT_EMQX_WSS_URL
+    } else {
+        trimmed
+    }
+}
+
+/// Returns true when `url` resolves to the built-in default public MQTT broker tier
+/// (empty, `DEFAULT_EMQX_WSS_URL`, or legacy `broker-cn.emqx.io`).
+pub fn is_default_public_mqtt_url(url: &str) -> bool {
+    normalize_default_mqtt_url(url)
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(DEFAULT_EMQX_WSS_URL)
+}
+
+/// Trims a configured signaling worker URL and normalizes historical fake placeholder domains to `""`.
+pub fn sanitize_worker_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let host = extract_authority_host(trimmed);
     if LEGACY_FAKE_WORKER_HOSTS
         .iter()
         .any(|legacy| host.eq_ignore_ascii_case(legacy))
@@ -385,6 +417,45 @@ mod mqtt_framing_tests {
             sanitize_worker_url("  https://my-custom.workers.dev/  "),
             "https://my-custom.workers.dev/"
         );
+    }
+
+    #[test]
+    fn normalize_default_mqtt_url_migrates_legacy_cn_and_preserves_custom() {
+        use super::{
+            is_default_public_mqtt_url, normalize_default_mqtt_url, DEFAULT_EMQX_WSS_URL,
+            DEFAULT_PUBLIC_MQTT_BROKERS,
+        };
+        assert_eq!(DEFAULT_EMQX_WSS_URL, "wss://broker.emqx.io:8084/mqtt");
+        assert_eq!(
+            DEFAULT_PUBLIC_MQTT_BROKERS,
+            &[
+                "wss://broker.emqx.io:8084/mqtt",
+                "wss://broker.hivemq.com:8884/mqtt"
+            ]
+        );
+        assert_eq!(normalize_default_mqtt_url(""), DEFAULT_EMQX_WSS_URL);
+        assert_eq!(normalize_default_mqtt_url("   "), DEFAULT_EMQX_WSS_URL);
+        assert_eq!(
+            normalize_default_mqtt_url("wss://broker-cn.emqx.io:8084/mqtt"),
+            DEFAULT_EMQX_WSS_URL
+        );
+        assert_eq!(
+            normalize_default_mqtt_url("  WSS://BROKER-CN.EMQX.IO:8084/mqtt/  "),
+            DEFAULT_EMQX_WSS_URL
+        );
+        assert_eq!(
+            normalize_default_mqtt_url("wss://custom-emqx.example.org:8084/mqtt"),
+            "wss://custom-emqx.example.org:8084/mqtt"
+        );
+        assert_eq!(
+            normalize_default_mqtt_url("ws://127.0.0.1:18083"),
+            "ws://127.0.0.1:18083"
+        );
+        assert!(is_default_public_mqtt_url(""));
+        assert!(is_default_public_mqtt_url("wss://broker-cn.emqx.io:8084/mqtt"));
+        assert!(is_default_public_mqtt_url("wss://broker.emqx.io:8084/mqtt"));
+        assert!(!is_default_public_mqtt_url("wss://broker.hivemq.com:8884/mqtt"));
+        assert!(!is_default_public_mqtt_url("ws://127.0.0.1:18083"));
     }
 }
 

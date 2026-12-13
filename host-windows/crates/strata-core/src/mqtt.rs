@@ -12,6 +12,7 @@ use super::hub::{remember_card, CardRecord, HubCommand, HubEvent};
 
 const LEASE_MS: u64 = 45_000;
 
+#[derive(Clone)]
 pub(super) struct Topics {
     root: String,
     device: String,

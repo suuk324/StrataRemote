@@ -739,21 +739,33 @@ fn ffi_legacy_fake_worker_domains_sanitize_and_assist_defaults_to_cn_emqx() {
     let mut opts = ConnectOptions::default();
     assert!(matches!(
         select_assist_signaling(&opts),
-        AssistSignaling::Emqx(url) if url == "wss://broker-cn.emqx.io:8084/mqtt"
+        AssistSignaling::Emqx(url) if url == "wss://broker.emqx.io:8084/mqtt"
     ));
 
     opts.worker_url = "https://signal.strata-remote.workers.dev".into();
     opts.assist_worker_url = "https://signal.strata.example/".into();
     assert!(matches!(
         select_assist_signaling(&opts),
-        AssistSignaling::Emqx(url) if url == "wss://broker-cn.emqx.io:8084/mqtt"
+        AssistSignaling::Emqx(url) if url == "wss://broker.emqx.io:8084/mqtt"
     ));
 
     opts.assist_worker_url = "".into();
     opts.worker_url = "https://signal.lumadesk.workers.dev".into();
     assert!(matches!(
         select_assist_signaling(&opts),
-        AssistSignaling::Emqx(url) if url == "wss://broker-cn.emqx.io:8084/mqtt"
+        AssistSignaling::Emqx(url) if url == "wss://broker.emqx.io:8084/mqtt"
+    ));
+
+    // Legacy poisoned broker-cn.emqx.io passed by older clients must normalize to broker.emqx.io
+    opts.mqtt_url = "wss://broker-cn.emqx.io:8084/mqtt".into();
+    assert!(matches!(
+        select_assist_signaling(&opts),
+        AssistSignaling::Emqx(url) if url == "wss://broker.emqx.io:8084/mqtt"
+    ));
+    opts.assist_mqtt_url = "wss://broker-cn.emqx.io:8084/mqtt".into();
+    assert!(matches!(
+        select_assist_signaling(&opts),
+        AssistSignaling::Emqx(url) if url == "wss://broker.emqx.io:8084/mqtt"
     ));
 
     opts.assist_mqtt_url = "wss://custom-emqx.example.org:8084/mqtt".into();
@@ -775,7 +787,7 @@ fn ffi_legacy_fake_worker_domains_sanitize_and_assist_defaults_to_cn_emqx() {
         json!({
             "group_code": secret.code().as_str(),
             "worker": "https://signal.strata-remote.workers.dev",
-            "mqtt": "wss://broker-cn.emqx.io:8084/mqtt",
+            "mqtt": "wss://broker.emqx.io:8084/mqtt",
             "local_device_id": "ffi-test-controller",
         })
         .to_string(),
@@ -944,7 +956,7 @@ fn ffi_group_wan_reuses_existing_hub_signaling_channel_without_second_socket() {
             "peer_id": host_device_id,
             "group_code": secret.code().as_str(),
             "local_device_id": ctrl_device_id,
-            "mqtt_url": "wss://broker-cn.emqx.io:8084/mqtt",
+            "mqtt_url": "wss://broker.emqx.io:8084/mqtt",
         })
         .to_string(),
     )

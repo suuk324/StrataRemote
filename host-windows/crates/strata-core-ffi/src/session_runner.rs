@@ -6,7 +6,9 @@ use base64::Engine as _;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use lumadesk_proto::crypto::HostIdentity;
 use lumadesk_proto::media::{decode_input_batch, InputEvent, UdpChannel, VideoCodecId};
-use lumadesk_proto::signaling::{sanitize_worker_url, DEFAULT_EMQX_WSS_URL};
+use lumadesk_proto::signaling::{
+    normalize_default_mqtt_url, sanitize_worker_url, DEFAULT_EMQX_WSS_URL,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -2215,9 +2217,9 @@ pub(crate) fn select_assist_signaling(opts: &ConnectOptions) -> AssistSignaling 
     if !worker_url.is_empty() {
         AssistSignaling::Worker(worker_url)
     } else if !opts.assist_mqtt_url.trim().is_empty() {
-        AssistSignaling::Emqx(opts.assist_mqtt_url.trim().to_string())
+        AssistSignaling::Emqx(normalize_default_mqtt_url(&opts.assist_mqtt_url).to_string())
     } else if !opts.mqtt_url.trim().is_empty() {
-        AssistSignaling::Emqx(opts.mqtt_url.trim().to_string())
+        AssistSignaling::Emqx(normalize_default_mqtt_url(&opts.mqtt_url).to_string())
     } else {
         AssistSignaling::Emqx(DEFAULT_EMQX_URL.to_string())
     }

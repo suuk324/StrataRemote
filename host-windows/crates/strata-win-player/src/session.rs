@@ -2330,7 +2330,7 @@ mod tests {
                 "",
                 "https://signal.lumadesk.workers.dev"
             ),
-            AssistSignaling::Emqx(url) if url == "wss://broker-cn.emqx.io:8084/mqtt"
+            AssistSignaling::Emqx(url) if url == "wss://broker.emqx.io:8084/mqtt"
         ));
         assert!(matches!(
             select_assist_signaling(
@@ -2338,7 +2338,7 @@ mod tests {
                 "https://signal.lumadesk.workers.dev",
                 "https://signal.strata-remote.workers.dev"
             ),
-            AssistSignaling::Emqx(url) if url == "wss://broker-cn.emqx.io:8084/mqtt"
+            AssistSignaling::Emqx(url) if url == "wss://broker.emqx.io:8084/mqtt"
         ));
         assert!(matches!(
             select_assist_signaling(

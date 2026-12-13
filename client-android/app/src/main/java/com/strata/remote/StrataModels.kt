@@ -26,7 +26,7 @@ object StrataProtocolConstants {
     const val STREAM_BULK = 2
 
     const val DEFAULT_WORKER_URL = ""
-    const val DEFAULT_EMQX_URL = "wss://broker-cn.emqx.io:8084/mqtt"
+    const val DEFAULT_EMQX_URL = "wss://broker.emqx.io:8084/mqtt"
 
     private val legacyFakeWorkerHosts = setOf(
         "signal.strata.example",

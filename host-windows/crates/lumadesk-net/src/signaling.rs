@@ -1,5 +1,5 @@
 //! Zero-Server 4-Mode Pluggable End-to-End Encrypted WAN Signaling (V5 M5):
-//! 1. `emqx_cn_e2ee` (Default): `wss://broker-cn.emqx.io:8084/mqtt` (pure MQTT 3.1.1 over WSS)
+//! 1. `emqx_cn_e2ee` (Default): Dual public MQTT 3.1.1 over WSS failover (`wss://broker.emqx.io:8084/mqtt` <-> `wss://broker.hivemq.com:8884/mqtt`)
 //!    - Hidden HMAC-SHA256 topic: `lumadesk/v2/<hmac_hex_24>` (zero plaintext device_code leaked!)
 //!    - Payload sealed with AES-256-GCM + Ed25519 signature + ±30s replay timestamp!
 //! 2. `cloudflare_custom`: Self-hosted zero-cost Cloudflare Workers + Durable Objects (`workers/signal-worker/`)
@@ -56,10 +56,21 @@ fn cloudflare_room_url(base: &str, hidden_topic: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// Spawns the persistent zero-server E2EE WAN signaling daemon (MQTT 3.1.1 over EMQX WSS):
+fn select_signaling_endpoint(settings: &crate::state::HostSettings, broker_idx: usize) -> (bool, String) {
+    if settings.signaling_mode == "cloudflare_custom" {
+        let custom = sanitize_worker_url(&settings.custom_signaling_url);
+        if !custom.is_empty() {
+            return (true, custom);
+        }
+    }
+    let idx = broker_idx % DEFAULT_PUBLIC_MQTT_BROKERS.len();
+    (false, DEFAULT_PUBLIC_MQTT_BROKERS[idx].to_owned())
+}
+
+/// Spawns the persistent zero-server E2EE WAN signaling daemon (MQTT 3.1.1 over public WSS brokers):
 /// - Publishes retained AES-256-GCM + Ed25519 signed `SignalEndpointBeacon` on `{hidden_topic}` every 20s
 /// - Subscribes to `{hidden_topic}/punch` for client `SignalPunchOffer`s and fires simultaneous UDP `PunchProbe`s
-/// - Automatically reconnects on transient network drops and updates `signaling_online`
+/// - Rotates across `DEFAULT_PUBLIC_MQTT_BROKERS` on disconnect/error and updates `signaling_online`
 pub fn spawn_emqx_signaling_daemon(
     store: HostStateStore,
     udp_socket: Arc<DualUdpSocket>,
@@ -71,6 +82,7 @@ pub fn spawn_emqx_signaling_daemon(
 ) {
     tokio::spawn(async move {
         let mut backoff_secs = 3u64;
+        let mut broker_idx = 0usize;
         loop {
             let settings = store.state().settings;
             if settings.signaling_mode == "direct_only" {
@@ -78,15 +90,10 @@ pub fn spawn_emqx_signaling_daemon(
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
-            let cloudflare = settings.signaling_mode == "cloudflare_custom";
-            let url = if cloudflare {
-                settings.custom_signaling_url.trim()
-            } else {
-                DEFAULT_EMQX_WSS_URL
-            };
+            let (cloudflare, url) = select_signaling_endpoint(&settings, broker_idx);
 
             match run_signaling_session(
-                url,
+                &url,
                 cloudflare,
                 &store,
                 &udp_socket,
@@ -102,10 +109,23 @@ pub fn spawn_emqx_signaling_daemon(
                     backoff_secs = 3;
                 }
                 Err(e) => {
-                    warn!("WAN E2EE signaling disconnected ({url}): {e:#}; retrying in {backoff_secs}s");
                     signaling_online.store(false, Ordering::Relaxed);
-                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                    backoff_secs = (backoff_secs * 2).min(20);
+                    if !cloudflare && DEFAULT_PUBLIC_MQTT_BROKERS.len() > 1 {
+                        broker_idx = (broker_idx + 1) % DEFAULT_PUBLIC_MQTT_BROKERS.len();
+                        if broker_idx != 0 {
+                            let next_url = DEFAULT_PUBLIC_MQTT_BROKERS[broker_idx];
+                            warn!("WAN E2EE signaling disconnected ({url}): {e:#}; failing over to {next_url}");
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        } else {
+                            warn!("WAN E2EE signaling disconnected ({url}): {e:#}; all public brokers tried, retrying in {backoff_secs}s");
+                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                            backoff_secs = (backoff_secs * 2).min(20);
+                        }
+                    } else {
+                        warn!("WAN E2EE signaling disconnected ({url}): {e:#}; retrying in {backoff_secs}s");
+                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        backoff_secs = (backoff_secs * 2).min(20);
+                    }
                 }
             }
         }
@@ -230,9 +250,11 @@ async fn run_signaling_session(
             }
             _ = beacon_tick.tick() => {
                 let current = store.state();
+                let next_custom = sanitize_worker_url(&current.settings.custom_signaling_url);
+                let next_cf = current.settings.signaling_mode == "cloudflare_custom" && !next_custom.is_empty();
                 if current.settings.signaling_mode == "direct_only"
-                    || (current.settings.signaling_mode == "cloudflare_custom") != cloudflare
-                    || (cloudflare && current.settings.custom_signaling_url.trim() != url)
+                    || next_cf != cloudflare
+                    || (cloudflare && next_custom != url)
                     || current.device_code != st.device_code
                 {
                     signaling_online.store(false, Ordering::Relaxed);
@@ -407,9 +429,39 @@ mod tests {
         assert_eq!(parsed_payload, b"{\"ok\":1}");
     }
 
+    #[test]
+    fn public_signaling_endpoint_rotates_and_normalizes_legacy_workers() {
+        let mut settings = crate::state::HostSettings::default();
+        assert_eq!(
+            select_signaling_endpoint(&settings, 0),
+            (false, "wss://broker.emqx.io:8084/mqtt".to_string())
+        );
+        assert_eq!(
+            select_signaling_endpoint(&settings, 1),
+            (false, "wss://broker.hivemq.com:8884/mqtt".to_string())
+        );
+        assert_eq!(
+            select_signaling_endpoint(&settings, 2),
+            (false, "wss://broker.emqx.io:8084/mqtt".to_string())
+        );
+
+        settings.signaling_mode = "cloudflare_custom".to_string();
+        settings.custom_signaling_url = "https://signal.strata-remote.workers.dev".to_string();
+        assert_eq!(
+            select_signaling_endpoint(&settings, 1),
+            (false, "wss://broker.hivemq.com:8884/mqtt".to_string())
+        );
+
+        settings.custom_signaling_url = "https://my-cf.example.com".to_string();
+        assert_eq!(
+            select_signaling_endpoint(&settings, 1),
+            (true, "https://my-cf.example.com".to_string())
+        );
+    }
+
     #[tokio::test]
     async fn gate4_live_emqx_wss_e2ee_beacon_roundtrip() {
-        // Real Gate 4 live test against broker-cn.emqx.io:8084 WSS
+        // Real Gate 4 live test against broker.emqx.io:8084 WSS
         let mut req = DEFAULT_EMQX_WSS_URL.into_client_request().unwrap();
         req.headers_mut()
             .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("mqtt"));
