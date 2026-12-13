@@ -748,9 +748,6 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
 
     private func handlePencilTouches(_ touches: Set<UITouch>, event: UIEvent?, phase: UInt8) {
         guard !viewOnly else { return }
-        if phase == .began, let (_, y) = position {
-            recordDesktopTouchAnchor(normY: y)
-        }
         var batch: [InputEvent] = []
         for touch in touches {
             let key = ObjectIdentifier(touch)
@@ -767,6 +764,9 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
             for sample in samples {
                 guard let (x, y) = mapPointToDesktop(sample.preciseLocation(in: self)) else { continue }
                 let nextPhase: UInt8 = activePencilId == key ? 1 : 0
+                if nextPhase == 0 {
+                    recordDesktopTouchAnchor(normY: y)
+                }
                 activePencilId = key
                 lastPencilPosition = (x, y)
                 let pressure = ApplePencilMath.mapPressure(force: sample.force, maxForce: sample.maximumPossibleForce)
@@ -808,9 +808,6 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
     // MARK: - Native 10-Finger Multi-Touch Handler (`平板触控模式`)
 
     private func handleNativeMultiTouch(_ touches: Set<UITouch>, phase: UInt8) {
-        if phase == .began, let (_, y) = position {
-            recordDesktopTouchAnchor(normY: y)
-        }
         var batch: [InputEvent] = []
         var updated = Set<UInt32>()
         for touch in touches {
