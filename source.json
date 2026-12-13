@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "5.1.3",
+          "buildVersion": "34",
+          "date": "2026-12-13T10:16:36Z",
+          "localizedDescription": "Strata Remote v5.1.3 (Build 34) — 双活公共 MQTT 信令热修复：默认公共信令由受 DNS 污染的 broker-cn.emqx.io 全面切换为 wss://broker.emqx.io:8084/mqtt（主用）+ wss://broker.hivemq.com:8884/mqtt（热备/自动故障转移）双活容灾组合，自动迁移历史残留配置并增强去重与防脑裂保护，同时细化建连诊断与精确 Broker 错误提示；IPA 4.80 MiB（5,029,086 字节），保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/StrataRemote/releases/download/v5.1.3/Strata.ipa",
+          "size": 5029086,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "5.1.2",
           "buildVersion": "33",
           "date": "2026-12-13T06:08:00Z",
