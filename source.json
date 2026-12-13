@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "5.1.2",
+          "buildVersion": "33",
+          "date": "2026-12-13T06:08:00Z",
+          "localizedDescription": "Strata Remote v5.1.2 (Build 33) — Wi-Fi/5G 超低延迟传输优化（独立输入线程零等待响应与 WAN 拥塞/Pacer 调优）、iOS/iPadOS 双击与黑边边界修复、系统与虚拟键盘智能避让（含手动偏移微调）、快捷键盘栏与虚拟键位 v2 升级，同步配套 Android 1:1 全量体验对齐、v2 专业级虚拟键位映射与正式签名 Release APK 发布；IPA 4.72 MiB（4,944,490 字节），保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/StrataRemote/releases/download/v5.1.2/Strata.ipa",
+          "size": 4944490,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "5.1.1",
           "buildVersion": "32",
           "date": "2026-12-10T04:57:44Z",
