@@ -42,15 +42,6 @@ enum ConnectStage: Int, Equatable {
     }
 }
 
-enum StreamConnectionState: Equatable {
-    case idle
-    case connecting(String)
-    case streaming
-    case reconnecting(Int, String)
-    case disconnecting
-    case failed(String)
-}
-
 struct FileTransferRecord: Identifiable, Equatable {
     enum Direction: String {
         case received = "已收"
@@ -83,6 +74,8 @@ struct StreamStatsSnapshot {
 final class LumaStreamSession: ObservableObject {
     @Published var state: StreamConnectionState = .idle
     @Published var connectStage: ConnectStage = .routeDiscovery
+    @Published private(set) var firstFrameTimedOut = false
+    @Published private(set) var desktopVideoReady = false
     @Published private(set) var activeRouteLabel = "未连接"
     @Published var stats = StreamStatsSnapshot()
     @Published var displays: [DisplayInfo] = []
@@ -104,7 +97,9 @@ final class LumaStreamSession: ObservableObject {
     @Published var fileTransferStatus: String?
     @Published var recentFileTransfers: [FileTransferRecord] = []
     @Published var quickApps: [QuickAppInfo] = []
-    @Published private(set) var fileTransferConnectionGeneration: UInt64?
+    var fileTransferConnectionGeneration: UInt64? {
+        state.fileTransferGeneration(connectionGeneration)
+    }
     @Published private(set) var canPauseFileTransfer = false
     @Published private(set) var canCancelFileTransfer = false
     @Published private(set) var fileTransferProgress: Double?
@@ -186,12 +181,19 @@ final class LumaStreamSession: ObservableObject {
     private var lastDecodeRecoveryRequest: CFTimeInterval = 0
     private var decodeRecoveryWork: DispatchWorkItem?
     private var disconnectCompletion: ((SessionExitOutcome) -> Void)?
-    private var firstFramePresentedAt: CFTimeInterval?
+    private var firstFrameWait = FirstFrameWait()
+    private var presentation = DesktopPresentation()
+    private var videoPresentationActive: Bool { presentation.active }
     private var lastStreamNativeSize: CGSize = .zero
     private var lastStreamFormatRevision: UInt64 = 0
-    private var heldInputReleases = Set<InputEvent>()
+    private var heldInputReleases = HeldInputReleases()
+    private let pointerMotion = PendingPointerMotion()
+    private var hostAllowsInput = true
     private var foregroundInputAllowed = false
-    private var canSendLocalInput: Bool { connected && foregroundInputAllowed }
+    private var canSendLocalInput: Bool {
+        foregroundInputAllowed && hostAllowsInput && videoPresentationActive && !userRequestedDisconnect && !recoveringVideo
+            && firstFrameWait.desktopReady(connected: connected, headless: isHeadlessSession)
+    }
     private var localAudioMuted = false
 
     private var groupImageClipboard = GroupImageClipboardAssembler()
@@ -204,8 +206,7 @@ final class LumaStreamSession: ObservableObject {
     private var incomingFile: IncomingFileTransfer?
     private var queuedDownloads: [FileEntryInfo] = []
     private var outgoingFile: OutgoingFileTransfer?
-    private var pendingUploadAcks: Set<UInt64> = []
-    private var waitingForUploadInit = false
+    private var uploadAcks = UploadAckWindow()
     private var uploadDirectory: String?
     private var uploadNeedsResume = false
     private var currentFilePath = ""
@@ -214,7 +215,21 @@ final class LumaStreamSession: ObservableObject {
     private var remoteTerminal: RemoteTerminalProgress?
     private var micProgress: MicrophoneProgress?
     private var activeMicRequest: UInt64?
-    private var micPermissionRequest: UInt64 = 0
+    // Only netQueue advances this counter. The UI rechecks it before
+    // publishing queued levels and permission responses.
+    private var micRequestNumber: UInt64 = 0
+    private var micPermissionRequest: UInt64 {
+        get {
+            mediaStateLock.lock()
+            defer { mediaStateLock.unlock() }
+            return micRequestNumber
+        }
+        set {
+            mediaStateLock.lock()
+            micRequestNumber = newValue
+            mediaStateLock.unlock()
+        }
+    }
     private var lastMicLevelPublishedAt: CFTimeInterval = 0
     private var micWatchdogTimer: DispatchSourceTimer?
     private var keepaliveTimer: DispatchSourceTimer?
@@ -224,22 +239,23 @@ final class LumaStreamSession: ObservableObject {
     private var lastDecodeMs: Double = 0
 
     init() {
-        audioPlayer.onMicCaptureEvent = { [weak self] event in
-            self?.netQueue.async {
-                guard let self, let req = self.activeMicRequest else { return }
-                self.handleMicrophoneCaptureEvent(event, request: req)
-            }
-        }
-        audioPlayer.onMicAudioChunk = { [weak self] chunk, count, rms in
-            self?.netQueue.async {
-                guard let self, let req = self.activeMicRequest else { return }
-                self.sendMicrophoneSample(chunk, count: count, rms: rms, request: req)
-            }
-        }
         videoDecoder.onDecodeError = { [weak self] in
-            self?.netQueue.async { [weak self] in
-                guard let self, self.connected, !self.userRequestedDisconnect else { return }
+            guard let self else { return }
+            let generation = self.connectionGeneration
+            self.netQueue.async { [weak self] in
+                guard let self, self.connectionGeneration == generation, self.connected,
+                      self.videoPresentationActive, !self.isHeadlessSession, !self.recoveringVideo,
+                      !self.userRequestedDisconnect else { return }
+                let hadPicture = self.firstFrameWait.presentedAt != nil
+                guard self.firstFrameWait.shouldRecoverFromDecodeError(at: CACurrentMediaTime()) else { return }
+                if hadPicture {
+                    self.suspendDesktopInput()
+                    // The decoder already handles its own failures. Re-arm Metal's
+                    // one-shot callback so a new frame can end this recovery.
+                    self.onVideoRecovery?()
+                }
                 self.scheduleDecodeRecovery()
+                self.scheduleWaitingFirstFrameFallback()
             }
         }
         startDebouncedPathMonitor()
@@ -251,7 +267,8 @@ final class LumaStreamSession: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.decodeRecoveryWork = nil
-            guard self.connected, !self.userRequestedDisconnect else { return }
+            guard self.connected, self.videoPresentationActive, !self.recoveringVideo,
+                  !self.userRequestedDisconnect else { return }
             self.lastDecodeRecoveryRequest = CACurrentMediaTime()
             self.bridge?.requestKeyframe(forceIDR: true)
         }
@@ -281,7 +298,6 @@ final class LumaStreamSession: ObservableObject {
             self.teardownTransportOnNetQueue()
             self.userRequestedDisconnect = false
             DispatchQueue.main.async { self.takenOverReason = nil }
-            self.connectionGeneration &+= 1
             let gen = self.connectionGeneration
             let headless = (panel == .files || panel == .terminal)
             self.isHeadlessSession = headless
@@ -417,7 +433,6 @@ final class LumaStreamSession: ObservableObject {
             self.teardownTransportOnNetQueue()
             self.userRequestedDisconnect = false
             DispatchQueue.main.async { self.takenOverReason = nil }
-            self.connectionGeneration &+= 1
             let gen = self.connectionGeneration
             self.isHeadlessSession = false
             self.targetStreamReq = request
@@ -482,7 +497,6 @@ final class LumaStreamSession: ObservableObject {
             self.teardownTransportOnNetQueue()
             self.userRequestedDisconnect = false
             DispatchQueue.main.async { self.takenOverReason = nil }
-            self.connectionGeneration &+= 1
             let gen = self.connectionGeneration
             self.isHeadlessSession = false
             self.targetStreamReq = streamConfig
@@ -565,8 +579,10 @@ final class LumaStreamSession: ObservableObject {
             self.stopMicrophone()
             self.queueHeldInputReleases()
             bridge.send(["type": "disconnect"], stream: 1, control: true)
+            let generation = self.connectionGeneration
             let work = DispatchWorkItem { [weak self] in
-                self?.finishDisconnect(.unconfirmed)
+                guard let self, self.connectionGeneration == generation else { return }
+                self.finishDisconnect(.unconfirmed)
             }
             self.disconnectWork = work
             self.netQueue.asyncAfter(deadline: .now() + .milliseconds(450), execute: work)
@@ -577,13 +593,17 @@ final class LumaStreamSession: ObservableObject {
         guard disconnectWork != nil else { return }
         let completion = disconnectCompletion
         teardownTransportOnNetQueue()
+        let generation = connectionGeneration
         DispatchQueue.main.async {
+            guard self.connectionGeneration == generation else { return }
             self.state = .idle
             completion?(outcome)
         }
     }
 
     private func teardownTransportOnNetQueue() {
+        // Invalidate in-flight media and permission callbacks before releasing the bridge.
+        connectionGeneration &+= 1
         stopTimers()
         disconnectWork?.cancel()
         disconnectWork = nil
@@ -598,23 +618,45 @@ final class LumaStreamSession: ObservableObject {
         bridge?.disconnect()
         bridge = nil
         videoDecoder.invalidate()
-        audioPlayer.resetForNewSession()
         audioPlayer.stop()
         connected = false
-        firstFramePresentedAt = nil
-        heldInputReleases.removeAll()
+        firstFrameWait = FirstFrameWait()
+        heldInputReleases = HeldInputReleases()
+        foregroundInputAllowed = false
+        hostAllowsInput = true
+        groupImageClipboard = GroupImageClipboardAssembler()
         incomingFile = nil
         outgoingFile = nil
         queuedDownloads.removeAll()
-        pendingUploadAcks.removeAll()
-        waitingForUploadInit = false
+        uploadAcks = UploadAckWindow()
         remoteTerminal = nil
         terminalUTF8Tail.removeAll()
         micProgress = nil
         activeMicRequest = nil
+        micPermissionRequest &+= 1
         lastMicLevelPublishedAt = 0
         lastStreamNativeSize = .zero
         DispatchQueue.main.async {
+            self.hostState = nil
+            self.hostCapabilities = nil
+            self.activeHostMute = false
+            self.activePrivacyMode = "off"
+            self.clipboardChangeCount = nil
+            self.lastClipboardDigest = nil
+            self.remoteFileEntries = []
+            self.fileListError = nil
+            self.isLoadingFileList = false
+            self.recentFileTransfers = []
+            self.quickApps = []
+            self.terminalOutput = ""
+            self.terminalCarriageReturnPending = false
+            self.firstFrameTimedOut = false
+            self.desktopVideoReady = false
+            self.canCancelFileTransfer = false
+            self.canPauseFileTransfer = false
+            self.fileTransferPaused = false
+            self.fileTransferProgress = nil
+            self.fileTransferStatus = nil
             self.terminalStatus = .idle
             self.terminalNotice = nil
             self.microphoneStatus = .off
@@ -722,12 +764,13 @@ final class LumaStreamSession: ObservableObject {
         case "connected_lan", "connected_p2p", "connected_relay":
             guard !userRequestedDisconnect else { return }
             let wasReconnecting = recoveringVideo
-            recoveringVideo = false
-            if wasReconnecting {
-                resetVideoWatchdog()
-                bridge?.requestKeyframe(forceIDR: true)
-            }
+            let wasConnected = connected
             connected = true
+            recoveringVideo = false
+            let modeIsHeadless = isHeadlessSession || st.mode == "headless"
+            if wasReconnecting && !modeIsHeadless {
+                resetVideoWatchdog(requestKeyframe: true)
+            }
             if wasReconnecting, let file = incomingFile, let previousId = file.id {
                 cancelFileOnHost(previousId)
                 do {
@@ -739,28 +782,37 @@ final class LumaStreamSession: ObservableObject {
                     startNextQueuedDownloadIfNeeded()
                 }
             }
-            if wasReconnecting, outgoingFile != nil, pendingUploadAcks.isEmpty {
+            if wasReconnecting, outgoingFile != nil, uploadAcks.isEmpty {
                 uploadNeedsResume = true
                 pumpUpload()
             }
-            let modeIsHeadless = isHeadlessSession || st.mode == "headless"
             if !modeIsHeadless {
                 if wasReconnecting {
                     audioPlayer.resetForNewSession()
                 }
                 audioPlayer.start()
                 audioPlayer.setPlaybackMuted(localAudioMuted)
+                if wasReconnecting, activeMicRequest != nil {
+                    micPermissionRequest &+= 1
+                    startAuthorizedMicrophone(request: micPermissionRequest)
+                }
             }
             bridge?.send(["type": "sources"], stream: 1, control: true)
+            // The media callback can beat the state event dispatched via the main queue.
+            let ready = (modeIsHeadless || videoPresentationActive)
+                && firstFrameWait.ready(connected: connected, headless: modeIsHeadless)
+            let generation = connectionGeneration
             DispatchQueue.main.async {
+                guard self.connectionGeneration == generation else { return }
                 self.clipboardChangeCount = UIPasteboard.general.changeCount
                 self.wanDiagnosticHint = nil
                 self.connectStage = modeIsHeadless ? .startingStream : .waitingForFirstFrame
-                if modeIsHeadless {
+                self.desktopVideoReady = ready && !modeIsHeadless
+                if ready {
                     self.state = .streaming
                 }
             }
-            if !modeIsHeadless && !wasReconnecting {
+            if !ready && !wasConnected && !wasReconnecting {
                 scheduleWaitingFirstFrameFallback()
             }
         case "upgrading_direct":
@@ -772,50 +824,91 @@ final class LumaStreamSession: ObservableObject {
             guard !userRequestedDisconnect else { return }
             reconnectAttemptCount += 1
             recoveringVideo = true
+            suspendDesktopInput()
             waitFirstFrameWork?.cancel()
             audioPlayer.resetForNewSession()
+            if let request = activeMicRequest {
+                audioPlayer.stopMicrophone()
+                publishMicrophone(.paused("等待网络恢复"), request: request, level: 0)
+            }
             let attempt = reconnectAttemptCount
             DispatchQueue.main.async {
+                self.firstFrameTimedOut = false
                 self.state = .reconnecting(attempt, "网络切换中，正在自动无缝恢复…")
             }
         case "disconnected":
             let detail = st.detail ?? "连接已断开"
             connected = false
-            stopMicrophone()
-            if !userRequestedDisconnect {
-                DispatchQueue.main.async {
-                    self.activeRouteLabel = "已断开"
-                    if self.takenOverReason != nil || detail.contains("接管") {
-                        self.takenOverReason = self.takenOverReason ?? detail
-                        self.state = .idle
-                    } else {
-                        self.state = .failed(detail)
-                    }
-                    self.terminalStatus = .closed(detail)
+            // A local disconnect still owns its ACK/timeout and completion.
+            guard !userRequestedDisconnect else { return }
+            teardownTransportOnNetQueue()
+            let generation = connectionGeneration
+            DispatchQueue.main.async {
+                guard self.connectionGeneration == generation else { return }
+                self.activeRouteLabel = "已断开"
+                if self.takenOverReason != nil || detail.contains("接管") {
+                    self.takenOverReason = self.takenOverReason ?? detail
+                    self.state = .idle
+                } else {
+                    self.state = .failed(detail)
                 }
+                self.terminalStatus = .closed(detail)
             }
         default:
             break
         }
     }
 
-    private func resetVideoWatchdog() {
+    private func suspendDesktopInput() {
+        queueHeldInputReleases()
+        let generation = connectionGeneration
+        DispatchQueue.main.async {
+            guard self.connectionGeneration == generation else { return }
+            self.desktopVideoReady = false
+            self.firstFrameTimedOut = false
+        }
+    }
+
+    private func resetVideoWatchdog(requestKeyframe: Bool = false) {
         guard !isHeadlessSession else { return }
-        firstFramePresentedAt = nil
+        suspendDesktopInput()
+        decodeRecoveryWork?.cancel()
+        decodeRecoveryWork = nil
+        firstFrameWait = FirstFrameWait(waitingSince: CACurrentMediaTime())
+        let generation = connectionGeneration
         videoDecoder.resetInlineForRecovery { [weak self] in
-            self?.onVideoRecovery?()
+            guard let self, self.connectionGeneration == generation else { return }
+            self.onVideoRecovery?()
+        }
+        if requestKeyframe, videoPresentationActive, firstFrameWait.takeImmediateRequest() {
+            scheduleDecodeRecovery()
         }
         scheduleWaitingFirstFrameFallback()
     }
 
     private func scheduleWaitingFirstFrameFallback() {
         waitFirstFrameWork?.cancel()
+        waitFirstFrameWork = nil
+        guard connected, !recoveringVideo, !userRequestedDisconnect, videoPresentationActive,
+              !isHeadlessSession, let delay = firstFrameWait.nextDelay else { return }
+        let generation = connectionGeneration
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.connected, !self.userRequestedDisconnect, self.firstFramePresentedAt == nil else { return }
-            self.bridge?.requestKeyframe(forceIDR: true)
+            guard let self, self.connectionGeneration == generation, self.connected, !self.recoveringVideo,
+                  !self.userRequestedDisconnect, self.videoPresentationActive,
+                  let action = self.firstFrameWait.timerFired() else { return }
+            switch action {
+            case .requestKeyframe:
+                self.scheduleDecodeRecovery()
+                self.scheduleWaitingFirstFrameFallback()
+            case .offerRetry:
+                DispatchQueue.main.async {
+                    guard self.connectionGeneration == generation else { return }
+                    self.firstFrameTimedOut = true
+                }
+            }
         }
         waitFirstFrameWork = work
-        netQueue.asyncAfter(deadline: .now() + 1.5, execute: work)
+        netQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func handleTelemetrySnapshot(_ snap: StrataV5TelemetrySnapshot) {
@@ -853,6 +946,7 @@ final class LumaStreamSession: ObservableObject {
         case "disconnected_ack":
             finishDisconnect(value["audio_restored"] as? Bool == false ? .audioRestoreFailed : .confirmed)
         case "stream_started":
+            // This describes the encoder. Only a presented frame enables desktop input.
             if let started = try? JSONDecoder().decode(StreamStartedResponse.self, from: data) {
                 let parsedDisplays = (value["displays"].flatMap { try? JSONSerialization.data(withJSONObject: $0) })
                     .flatMap { try? JSONDecoder().decode([DisplayInfo].self, from: $0) }
@@ -885,17 +979,26 @@ final class LumaStreamSession: ObservableObject {
                     if let fullRange = started.fullRange { self.actualFullRange = fullRange }
                     if let hdr10 = started.hdr10 { self.actualHdr10 = hdr10 }
                     if let yuv444 = started.yuv444 { self.actualYuv444 = yuv444 }
-                    self.state = .streaming
                 }
             }
         case "capabilities":
             if let caps = try? JSONDecoder().decode(HostCapabilities.self, from: data) {
-                DispatchQueue.main.async { self.hostCapabilities = caps }
+                let generation = connectionGeneration
+                DispatchQueue.main.async {
+                    guard self.connectionGeneration == generation else { return }
+                    self.hostCapabilities = caps
+                }
             }
         case "host_state":
+            let generation = connectionGeneration
+            if let allowed = value["allow_input_control"] as? Bool {
+                hostAllowsInput = allowed
+                if !allowed { queueHeldInputReleases() }
+            }
             let saveDir = (value["file_save_dir"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if let sync = try? JSONDecoder().decode(HostStateSync.self, from: data) {
                 DispatchQueue.main.async {
+                    guard self.connectionGeneration == generation else { return }
                     self.hostState = sync
                     self.activePrivacyMode = sync.privacyMode
                     self.activeHostMute = sync.hostMuteEnabled
@@ -903,6 +1006,7 @@ final class LumaStreamSession: ObservableObject {
                 }
             } else if !saveDir.isEmpty {
                 DispatchQueue.main.async {
+                    guard self.connectionGeneration == generation else { return }
                     self.hostFileSaveDir = saveDir
                 }
             }
@@ -1018,8 +1122,7 @@ final class LumaStreamSession: ObservableObject {
         case "file_chunk_ack":
             if let transferId = value["transfer_id"] as? String,
                let offset = (value["offset"] as? NSNumber)?.uint64Value,
-               let file = outgoingFile, file.id == transferId, pendingUploadAcks.remove(offset) != nil {
-                waitingForUploadInit = false
+               let file = outgoingFile, file.id == transferId, uploadAcks.acknowledge(offset) {
                 pumpUpload()
             }
         case "file_complete":
@@ -1049,11 +1152,15 @@ final class LumaStreamSession: ObservableObject {
         case "session_taken_over":
             let reason = (value["reason"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 ?? "连接已被设备空间内其他设备接管"
+            if disconnectWork != nil {
+                finishDisconnect(.takenOver(reason))
+                return
+            }
             userRequestedDisconnect = true
-            stopMicrophone()
-            stopTimers()
             teardownTransportOnNetQueue()
+            let generation = connectionGeneration
             DispatchQueue.main.async {
+                guard self.connectionGeneration == generation else { return }
                 self.takenOverReason = reason
                 self.state = .idle
             }
@@ -1064,12 +1171,19 @@ final class LumaStreamSession: ObservableObject {
 
     // MARK: - Presentation & Lifecycle Hooks
 
-    func recordFirstPresentation(generation: UInt64, at presentedAt: CFTimeInterval) {
+    func recordFirstPresentation(generation: UInt64, at presentedAt: CFTimeInterval, surface: VideoSurfaceLease) {
         netQueue.async { [weak self] in
-            guard let self, self.connectionGeneration == generation, self.connected, !self.recoveringVideo, !self.userRequestedDisconnect, self.firstFramePresentedAt == nil else { return }
-            self.firstFramePresentedAt = presentedAt
+            guard let self, surface.isCurrent, self.videoPresentationActive,
+                  self.connectionGeneration == generation, !self.recoveringVideo, !self.isHeadlessSession,
+                  !self.userRequestedDisconnect, self.firstFrameWait.recordPresentation(at: presentedAt) else { return }
             self.waitFirstFrameWork?.cancel()
+            self.decodeRecoveryWork?.cancel()
+            self.decodeRecoveryWork = nil
+            guard self.firstFrameWait.ready(connected: self.connected, headless: self.isHeadlessSession) else { return }
             DispatchQueue.main.async {
+                guard surface.isCurrent, self.connectionGeneration == generation else { return }
+                self.firstFrameTimedOut = false
+                self.desktopVideoReady = true
                 self.state = .streaming
             }
         }
@@ -1081,19 +1195,65 @@ final class LumaStreamSession: ObservableObject {
         decodeMetricsLock.unlock()
     }
 
-    func handleForegroundResume() {
+    func setVideoPresentationActive(_ active: Bool) {
         netQueue.async { [weak self] in
-            guard let self, self.connected else { return }
-            self.bridge?.requestKeyframe(forceIDR: true)
-            self.audioPlayer.ensureRunningIfNeeded()
+            guard let self else { return }
+            let change = self.presentation.update(foreground: active)
+            self.handlePresentationChange(change)
+        }
+    }
+
+    func setVideoSurfaceAttached(_ attached: Bool) {
+        netQueue.async { [weak self] in
+            guard let self else { return }
+            let change = self.presentation.update(attached: attached)
+            self.handlePresentationChange(change)
+        }
+    }
+
+    private func handlePresentationChange(_ change: DesktopPresentation.Change) {
+        guard change != .unchanged, !isHeadlessSession, !userRequestedDisconnect else { return }
+        firstFrameWait.requireNewPresentation(at: CACurrentMediaTime())
+        if change == .suspended {
+            suspendDesktopInput()
+            waitFirstFrameWork?.cancel()
+            waitFirstFrameWork = nil
+            decodeRecoveryWork?.cancel()
+            decodeRecoveryWork = nil
+            return
+        }
+        // The decoder may continue feeding PiP. Only a newly enqueued Metal
+        // image may reopen interactive input when returning to the foreground.
+        onVideoRecovery?()
+        guard connected, !recoveringVideo else { return }
+        if firstFrameWait.takeImmediateRequest() { scheduleDecodeRecovery() }
+        if firstFrameWait.nextDelay == nil {
+            let generation = connectionGeneration
+            DispatchQueue.main.async {
+                guard self.connectionGeneration == generation else { return }
+                self.firstFrameTimedOut = true
+            }
+        }
+        scheduleWaitingFirstFrameFallback()
+        audioPlayer.ensureRunningIfNeeded()
+    }
+
+    func retryFirstFrame() {
+        netQueue.async { [weak self] in
+            guard let self, self.connected, !self.recoveringVideo, !self.userRequestedDisconnect,
+                  !self.isHeadlessSession, self.firstFrameWait.presentedAt == nil,
+                  self.firstFrameWait.nextDelay == nil else { return }
+            self.resetVideoWatchdog(requestKeyframe: true)
         }
     }
 
     // MARK: - Input & Keyframe
 
     func setLocalInputEnabled(_ enabled: Bool) {
+        pointerMotion.seal()
+        let generation = connectionGeneration
         netQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.connectionGeneration == generation else { return }
             self.foregroundInputAllowed = enabled
             if !enabled {
                 self.queueHeldInputReleases()
@@ -1103,28 +1263,30 @@ final class LumaStreamSession: ObservableObject {
 
     func sendInput(_ events: [InputEvent]) {
         guard !events.isEmpty else { return }
-        netQueue.async { [weak self] in
-            guard let self, self.connected else { return }
+        let generation = connectionGeneration
+        pointerMotion.submit(events, generation: generation, to: netQueue) { [weak self] events in
+            guard let self, self.connected, self.connectionGeneration == generation else { return }
             let allowed = self.canSendLocalInput ? events : events.filter(\.isRelease)
             guard !allowed.isEmpty else { return }
-            self.trackHeldInputReleasesOnNetQueue(allowed)
+            self.heldInputReleases.record(allowed)
             self.bridge?.sendInputBatch(allowed)
         }
     }
 
     func sendReliableReleases(_ events: [InputEvent]) {
         guard !events.isEmpty else { return }
+        pointerMotion.seal()
+        let generation = connectionGeneration
         netQueue.async { [weak self] in
-            guard let self, self.connected else { return }
-            for ev in events { self.heldInputReleases.remove(ev) }
+            guard let self, self.connected, self.connectionGeneration == generation else { return }
             let releases = events.filter(\.isRelease)
+            self.heldInputReleases.record(releases)
             if !self.sendControlInputOnNetQueue(releases) {
                 let touchReleases = releases.filter {
                     if case .touchContact = $0 { return true }
                     return false
                 }
                 guard !touchReleases.isEmpty else { return }
-                let generation = self.connectionGeneration
                 self.netQueue.asyncAfter(deadline: .now() + .milliseconds(30)) { [weak self] in
                     guard let self, self.connected, self.connectionGeneration == generation else { return }
                     self.sendControlInputOnNetQueue(touchReleases)
@@ -1135,30 +1297,20 @@ final class LumaStreamSession: ObservableObject {
 
     func sendKeyboardInput(_ events: [InputEvent]) {
         guard !events.isEmpty else { return }
+        pointerMotion.seal()
+        let generation = connectionGeneration
         netQueue.async { [weak self] in
-            guard let self, self.connected else { return }
+            guard let self, self.connected, self.connectionGeneration == generation else { return }
             let allowed = self.canSendLocalInput ? events : events.filter(\.isRelease)
             guard !allowed.isEmpty else { return }
-            self.trackHeldInputReleasesOnNetQueue(allowed)
+            self.heldInputReleases.record(allowed)
             self.sendControlInputOnNetQueue(allowed)
-        }
-    }
-
-    private func trackHeldInputReleasesOnNetQueue(_ events: [InputEvent]) {
-        for event in events {
-            if let release = event.trackedRelease {
-                if event.isRelease {
-                    heldInputReleases.remove(release)
-                } else {
-                    heldInputReleases.insert(release)
-                }
-            }
         }
     }
 
     @discardableResult
     private func sendControlInputOnNetQueue(_ events: [InputEvent]) -> Bool {
-        let payloads = events.compactMap { event -> [String: Any]? in
+        func payload(_ event: InputEvent) -> [String: Any]? {
             switch event {
             case let .touchContact(id, phase, x, y):
                 return ["TouchContact": ["id": id, "phase": phase, "x_norm": x, "y_norm": y] as [String: Any]]
@@ -1177,14 +1329,20 @@ final class LumaStreamSession: ObservableObject {
                 return nil
             }
         }
-        guard !payloads.isEmpty else { return true }
-        return bridge?.send(["type": "input", "events": payloads], stream: 1, control: true) == true
+        for batch in reliableInputBatches(events) {
+            let payloads = batch.compactMap(payload)
+            guard !payloads.isEmpty else { continue }
+            guard bridge?.send(["type": "input", "events": payloads], stream: 1, control: true) == true else {
+                return false
+            }
+        }
+        return true
     }
 
     private func queueHeldInputReleases() {
-        guard !heldInputReleases.isEmpty else { return }
-        let releases = Array(heldInputReleases)
-        heldInputReleases.removeAll()
+        pointerMotion.seal()
+        let releases = heldInputReleases.take()
+        guard !releases.isEmpty else { return }
         bridge?.sendInputBatch(releases)
         sendControlInputOnNetQueue(releases)
     }
@@ -1452,7 +1610,10 @@ final class LumaStreamSession: ObservableObject {
     }
 
     func sendCtrlAltDel() {
-        netQueue.async { [weak self] in self?.bridge?.send(["type": "send_ctrl_alt_del"], stream: 1, control: true) }
+        netQueue.async { [weak self] in
+            guard let self, self.canSendLocalInput else { return }
+            self.bridge?.send(["type": "send_ctrl_alt_del"], stream: 1, control: true)
+        }
     }
 
     func sendWinCombo(vk: UInt16, scancode: UInt16) {
@@ -1496,8 +1657,9 @@ final class LumaStreamSession: ObservableObject {
     }
 
     func sendClipboardFromiPad(automatic: Bool = false) {
+        let generation = connectionGeneration
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.connectionGeneration == generation, self.state == .streaming else { return }
             let pb = UIPasteboard.general
             if let text = pb.string, !text.isEmpty {
                 let bytes = Data(text.utf8)
@@ -1505,6 +1667,8 @@ final class LumaStreamSession: ObservableObject {
                 if automatic && digest == self.lastClipboardDigest { return }
                 self.lastClipboardDigest = digest
                 self.netQueue.async {
+                    guard self.connectionGeneration == generation, self.connected, !self.userRequestedDisconnect,
+                          !automatic || self.autoClipboardSync else { return }
                     self.bridge?.send(["type": "set_clipboard", "text": text], stream: 1, control: true)
                 }
             } else if let img = pb.image, let png = img.pngData(),
@@ -1513,6 +1677,8 @@ final class LumaStreamSession: ObservableObject {
                 if automatic && digest == self.lastClipboardDigest { return }
                 self.lastClipboardDigest = digest
                 self.netQueue.async {
+                    guard self.connectionGeneration == generation, self.connected, !self.userRequestedDisconnect,
+                          !automatic || self.autoClipboardSync else { return }
                     self.sendClipboardImageChunks(png)
                 }
             }
@@ -1540,9 +1706,11 @@ final class LumaStreamSession: ObservableObject {
 
     private func applyRemoteClipboard(text: String?, imageData: Data?) {
         guard let bytes = text.map({ Data($0.utf8) }) ?? imageData else { return }
-        lastClipboardDigest = Data(SHA256.hash(data: bytes))
+        let generation = connectionGeneration
+        let digest = Data(SHA256.hash(data: bytes))
         DispatchQueue.main.async {
-            guard self.appliesRemoteClipboard else { return }
+            guard self.connectionGeneration == generation, self.appliesRemoteClipboard else { return }
+            self.lastClipboardDigest = digest
             let clipboard = UIPasteboard.general
             if let text {
                 clipboard.string = text
@@ -1556,63 +1724,91 @@ final class LumaStreamSession: ObservableObject {
     // MARK: - Binary Opus Microphone Uplink (Stream 0 B3 Fix)
 
     func setMicUplinkEnabled(_ enabled: Bool) {
+        let generation = connectionGeneration
+        netQueue.async { [weak self] in
+            guard let self, self.connectionGeneration == generation else { return }
+            guard enabled else {
+                self.stopMicrophone()
+                return
+            }
+            guard self.activeMicRequest == nil, !self.userRequestedDisconnect else { return }
+            self.requestMicrophoneAccess(generation: generation)
+        }
+    }
+
+    private func requestMicrophoneAccess(generation: UInt64) {
         micPermissionRequest &+= 1
         let request = micPermissionRequest
-        guard enabled else {
-            netQueue.async { [weak self] in self?.stopMicrophone() }
+        guard connected, !isHeadlessSession, !recoveringVideo else {
+            failMicrophone("请先建立远程桌面连接")
             return
         }
-        DispatchQueue.main.async { self.microphoneStatus = .waitingForPermission }
+        publishMicrophone(.waitingForPermission, request: request)
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             guard let self else { return }
             self.netQueue.async {
-                guard request == self.micPermissionRequest else { return }
+                guard generation == self.connectionGeneration, !self.userRequestedDisconnect,
+                      request == self.micPermissionRequest else { return }
                 guard granted else {
                     self.failMicrophone("请在 iOS 系统设置中允许麦克风权限")
                     return
                 }
-                guard self.connected else {
+                guard self.connected, !self.recoveringVideo, !self.isHeadlessSession else {
                     self.failMicrophone("请先建立远程连接")
                     return
                 }
-                self.activeMicRequest = request
-                let gen = UInt32(truncatingIfNeeded: request)
-                self.micProgress = MicrophoneProgress(generation: gen, supportsReceipt: true, now: CACurrentMediaTime())
-                self.bridge?.send(["type": "mic_start", "generation": Int(gen)], stream: 1, control: true)
-                self.audioPlayer.setMicUplinkEnabled(true)
-                self.publishMicrophone(.startingCapture, request: request)
+                self.startAuthorizedMicrophone(request: request)
             }
         }
     }
 
+    private func startAuthorizedMicrophone(request: UInt64) {
+        let gen = UInt32(truncatingIfNeeded: request)
+        guard bridge?.send(["type": "mic_start", "generation": Int(gen)], stream: 1, control: true) == true else {
+            failMicrophone("无法向电脑请求开启麦克风，请稍后重试")
+            return
+        }
+        activeMicRequest = request
+        micProgress = MicrophoneProgress(generation: gen, supportsReceipt: true, now: CACurrentMediaTime())
+        audioPlayer.startMicrophone(deliveryQueue: netQueue, onEvent: { [weak self] event in
+            self?.handleMicrophoneCaptureEvent(event, request: request)
+        }, onChunk: { [weak self] chunk, count, rms in
+            self?.sendMicrophoneSample(chunk, count: count, rms: rms, request: request)
+        })
+        publishMicrophone(.startingCapture, request: request, level: 0)
+    }
+
     private func handleMicrophoneCaptureEvent(_ event: MicrophoneCaptureEvent, request: UInt64) {
-        guard request == activeMicRequest else { return }
+        guard request == activeMicRequest, request == micPermissionRequest, connected,
+              !recoveringVideo, !userRequestedDisconnect else { return }
         switch event {
         case .starting:
             publishMicrophone(.startingCapture, request: request)
         case .interrupted:
             micProgress?.suspendCapture(at: CACurrentMediaTime())
-            publishMicrophone(.paused("音频会话已中断"), request: request)
+            publishMicrophone(.paused("音频会话已中断"), request: request, level: 0)
         case .failed(let reason):
             failMicrophone(reason)
         }
     }
 
     private func sendMicrophoneSample(_ opusChunk: Data, count: UInt16, rms: Float, request: UInt64) {
-        guard request == activeMicRequest, connected else { return }
-        bridge?.sendMicOpus(opusChunk)
+        guard request == activeMicRequest, request == micPermissionRequest, connected,
+              !recoveringVideo, !userRequestedDisconnect, count > 0,
+              bridge?.sendMicOpus(opusChunk) == true else { return }
         let now = CACurrentMediaTime()
         if let next = micProgress?.sample(at: now) {
             publishMicrophone(next, request: request)
         }
         if now - lastMicLevelPublishedAt >= 0.066 {
             lastMicLevelPublishedAt = now
-            DispatchQueue.main.async { self.micInputLevel = rms }
+            publishMicrophone(nil, request: request, level: rms)
         }
     }
 
     private func handleMicUplinkStatus(_ status: MicUplinkStatus) {
-        guard let state = micProgress?.receiver(status, at: CACurrentMediaTime()),
+        guard !recoveringVideo, !userRequestedDisconnect,
+              let state = micProgress?.receiver(status, at: CACurrentMediaTime()),
               let request = activeMicRequest else { return }
         if case .failed(let reason) = state {
             failMicrophone(reason)
@@ -1621,29 +1817,30 @@ final class LumaStreamSession: ObservableObject {
         }
     }
 
-    private func stopMicrophone() {
+    private func stopMicrophone(status: MicrophoneStatus = .off) {
+        micPermissionRequest &+= 1
         let gen = micProgress?.generation
         activeMicRequest = nil
         micProgress = nil
         lastMicLevelPublishedAt = 0
-        audioPlayer.setMicUplinkEnabled(false)
+        audioPlayer.stopMicrophone()
         if let gen {
             bridge?.send(["type": "mic_stop", "generation": Int(gen)], stream: 1, control: true)
         }
-        DispatchQueue.main.async {
-            self.microphoneStatus = .off
-            self.micInputLevel = 0
-        }
+        publishMicrophone(status, request: micPermissionRequest, level: 0)
     }
 
     private func failMicrophone(_ reason: String) {
-        stopMicrophone()
-        DispatchQueue.main.async { self.microphoneStatus = .failed(reason) }
+        stopMicrophone(status: .failed(reason))
     }
 
-    private func publishMicrophone(_ status: MicrophoneStatus, request: UInt64) {
-        guard request == activeMicRequest else { return }
-        DispatchQueue.main.async { self.microphoneStatus = status }
+    private func publishMicrophone(_ status: MicrophoneStatus?, request: UInt64, level: Float? = nil) {
+        let generation = connectionGeneration
+        DispatchQueue.main.async {
+            guard self.connectionGeneration == generation, self.micPermissionRequest == request else { return }
+            if let status { self.microphoneStatus = status }
+            if let level { self.micInputLevel = level }
+        }
     }
 
     // MARK: - Stream 2 Bulk File Transfer
@@ -1677,8 +1874,11 @@ final class LumaStreamSession: ObservableObject {
         }
     }
 
-    func uploadLocalFile(url: URL, targetDir: String?) {
-        startUpload(url: url, targetDir: targetDir, importedPhoto: nil)
+    func uploadLocalFile(url: URL, targetDir: String?, connectionGeneration: UInt64) {
+        netQueue.async { [weak self] in
+            guard let self, self.connectionGeneration == connectionGeneration else { return }
+            self.startUploadOnNetQueue(url: url, targetDir: targetDir, importedPhoto: nil)
+        }
     }
 
     func uploadImportedPhoto(_ photo: ImportedPhoto, targetDir: String?, connectionGeneration: UInt64) {
@@ -1688,14 +1888,8 @@ final class LumaStreamSession: ObservableObject {
         }
     }
 
-    private func startUpload(url: URL, targetDir: String?, importedPhoto: ImportedPhoto?) {
-        netQueue.async { [weak self] in
-            self?.startUploadOnNetQueue(url: url, targetDir: targetDir, importedPhoto: importedPhoto)
-        }
-    }
-
     private func startUploadOnNetQueue(url: URL, targetDir: String?, importedPhoto: ImportedPhoto?) {
-        guard connected else { return }
+        guard connected, !recoveringVideo, !userRequestedDisconnect else { return }
         guard outgoingFile == nil else {
             updateFileTransfer("请等待当前上传结束")
             return
@@ -1735,8 +1929,7 @@ final class LumaStreamSession: ObservableObject {
                 out.cancelRequested = true
                 self.cancelFileOnHost(out.id)
                 self.outgoingFile = nil
-                self.pendingUploadAcks.removeAll()
-                self.waitingForUploadInit = false
+                self.uploadAcks = UploadAckWindow()
             }
             self.queuedDownloads.removeAll()
             self.updateFileTransfer("已取消文件传输")
@@ -1767,27 +1960,25 @@ final class LumaStreamSession: ObservableObject {
     }
 
     private func pumpUpload() {
-        guard let file = outgoingFile, !file.paused, file.expectedHash == nil,
-              !waitingForUploadInit else { return }
+        guard let file = outgoingFile, !file.paused, file.expectedHash == nil else { return }
         do {
             if uploadNeedsResume {
-                guard pendingUploadAcks.isEmpty else { return }
+                guard uploadAcks.isEmpty else { return }
                 guard sendTypedBulk("file_upload_init", body: FileUploadInitMsg(
                     transferId: file.id, fileName: file.name, targetDir: uploadDirectory,
                     totalSize: file.totalSize, offset: file.byteCount
                 )) else { throw TransferIOError.sendFailed }
-                pendingUploadAcks.insert(file.byteCount)
-                waitingForUploadInit = true
+                uploadAcks.sentInit(at: file.byteCount)
                 uploadNeedsResume = false
                 return
             }
-            while pendingUploadAcks.count < 4, let chunk = try file.nextChunk() {
+            while uploadAcks.canSendChunk, let chunk = try file.nextChunk() {
                 guard sendTypedBulk("file_chunk", body: chunk) else { throw TransferIOError.sendFailed }
-                pendingUploadAcks.insert(chunk.offset)
+                uploadAcks.sentChunk(at: chunk.offset)
                 let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: file.byteCount), countStyle: .file)
                 updateFileTransfer("正在发送「\(file.name)」 · \(size)")
             }
-            if pendingUploadAcks.isEmpty {
+            if uploadAcks.isEmpty {
                 let done = try file.completion()
                 guard sendTypedBulk("file_complete", body: done) else { throw TransferIOError.sendFailed }
                 updateFileTransfer("正在等待电脑校验「\(file.name)」")
@@ -1795,8 +1986,7 @@ final class LumaStreamSession: ObservableObject {
         } catch {
             cancelFileOnHost(file.id)
             outgoingFile = nil
-            pendingUploadAcks.removeAll()
-            waitingForUploadInit = false
+            uploadAcks = UploadAckWindow()
             updateFileTransfer("上传失败：\(error.localizedDescription)")
         }
     }
@@ -1833,8 +2023,7 @@ final class LumaStreamSession: ObservableObject {
             startNextQueuedDownloadIfNeeded()
         } else if let file = outgoingFile, file.id == done.transferId {
             outgoingFile = nil
-            pendingUploadAcks.removeAll()
-            waitingForUploadInit = false
+            uploadAcks = UploadAckWindow()
             if done.ok {
                 let rec = FileTransferRecord(name: file.name, sizeBytes: done.totalSize, direction: .sent, timestamp: Date())
                 DispatchQueue.main.async { self.recentFileTransfers.insert(rec, at: 0) }
@@ -1869,14 +2058,12 @@ final class LumaStreamSession: ObservableObject {
         } else {
             progress = nil
         }
-        let gen = connectionGeneration
         DispatchQueue.main.async {
             self.fileTransferStatus = message
             self.canPauseFileTransfer = canPause
             self.fileTransferPaused = paused
             self.canCancelFileTransfer = canCancel
             self.fileTransferProgress = progress
-            self.fileTransferConnectionGeneration = gen
         }
     }
 
@@ -2054,8 +2241,9 @@ final class LumaStreamSession: ObservableObject {
                 }
             }
             if self.autoClipboardSync {
+                let generation = self.connectionGeneration
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.connected else { return }
+                    guard let self, self.connectionGeneration == generation, self.state == .streaming else { return }
                     let currentCount = UIPasteboard.general.changeCount
                     guard let previous = self.clipboardChangeCount else {
                         self.clipboardChangeCount = currentCount
@@ -2074,7 +2262,7 @@ final class LumaStreamSession: ObservableObject {
         let mw = DispatchSource.makeTimerSource(queue: netQueue)
         mw.schedule(deadline: .now() + 1.0, repeating: .seconds(1))
         mw.setEventHandler { [weak self] in
-            guard let self, let req = self.activeMicRequest,
+            guard let self, !self.recoveringVideo, let req = self.activeMicRequest,
                   let failure = self.micProgress?.failure(at: CACurrentMediaTime()) else { return }
             if req == self.micPermissionRequest {
                 self.failMicrophone(failure)

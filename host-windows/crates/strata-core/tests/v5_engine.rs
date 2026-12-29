@@ -8,8 +8,8 @@ use strata_core::{
         lan::{open_group_signal, seal_group_signal},
         session::{Received, ReliableStream, Role, Route, Session},
         signal::{
-            accept_offer, Candidates, Mapping, NatProfile, PendingOffer, StreamMode, StreamProfile,
-            V5Signal,
+            accept_offer, Candidates, GroupAnswerInbox, Mapping, NatProfile, PendingOffer,
+            PunchUpdate, SessionClose, StreamMode, StreamProfile, V5Signal,
         },
     },
 };
@@ -115,6 +115,97 @@ fn establish(mode: StreamMode, route: Route) -> Result<(Session, Session)> {
         Session::new(id, mode, route, Role::Controller, client_keys),
         Session::new(id, mode, route, Role::Host, host_keys),
     ))
+}
+
+#[test]
+fn group_relay_order_is_independent_of_the_signed_answer() -> Result<()> {
+    let client = HostIdentity::generate();
+    let host = HostIdentity::generate();
+    let group = GroupSecret::generate();
+    let mode = StreamMode::Headless;
+    let advertised = "127.0.0.1:49001".parse()?;
+    let early = "127.0.0.1:49002".parse()?;
+    for (early_delivery, signed_relay) in [(true, None), (true, Some(advertised)), (false, None)] {
+        let pending = PendingOffer::new(
+            &client,
+            "client".into(),
+            NAT,
+            Candidates::default(),
+            profile(mode),
+        )?;
+        let sid = pending.offer().session_id;
+        let label = hex::encode(sid);
+        let mut other = sid;
+        other[0] ^= 1;
+        let (answer, _) = accept_offer(
+            pending.offer(),
+            &client.public_bytes(),
+            &host,
+            NAT,
+            Candidates {
+                relay_v4: signed_relay.into_iter().collect(),
+                ..Candidates::default()
+            },
+            profile(mode),
+        )?;
+        let mut inbox = GroupAnswerInbox::new(sid);
+        let deliver = |signal| {
+            let bytes = seal_group_signal(&group, "host", "client", &label, &signal)?;
+            open_group_signal(&group, "host", "client", &label, &bytes)
+        };
+        let update = |session_id, relay_v4| {
+            deliver(V5Signal::PunchUpdate(PunchUpdate {
+                session_id,
+                candidates: Candidates { relay_v4, ..Candidates::default() },
+            }))
+        };
+        if early_delivery {
+            assert!(inbox.receive(update(sid, vec![early])?)?.is_none());
+        }
+        inbox.receive(update(other, vec![advertised])?)?;
+        inbox.receive(update(sid, vec![])?)?;
+        let close = |session_id| V5Signal::SessionClose(SessionClose {
+            session_id,
+            reason: "closed".into(),
+        });
+        assert!(inbox.receive(deliver(close(other))?)?.is_none());
+        let mut stale = answer.clone();
+        stale.session_id = other;
+        assert!(inbox.receive(deliver(V5Signal::SessionAnswer(stale))?)?.is_none());
+        let received = inbox
+            .receive(deliver(V5Signal::SessionAnswer(answer))?)?
+            .context("missing answer")?;
+        pending.finish(&received, &host.public_bytes())?;
+        if !early_delivery {
+            assert_eq!(inbox.peer_relay(&received), None);
+            inbox.receive(update(sid, vec![early])?)?;
+        }
+        assert_eq!(inbox.peer_relay(&received), Some(signed_relay.unwrap_or(early)));
+        assert!(inbox.receive(deliver(close(sid))?).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn disconnect_precedes_control_and_skips_pending_bulk() -> Result<()> {
+    for mode in [StreamMode::Stream, StreamMode::Headless] {
+        let (mut client, mut host) = establish(mode, Route::Relay)?;
+        client.queue_reliable(ReliableStream::Bulk, &[7; 1024]);
+        let packets = client.disconnect_packets();
+        assert!(matches!(
+            host.receive(&packets[0])?,
+            Received::Realtime(UdpChannel::SessionClose, _)
+        ));
+        let mut disconnect = false;
+        for packet in &packets[1..] {
+            let Received::Reliable(ReliableStream::Control, messages) = host.receive(packet)? else {
+                panic!("unexpected payload while closing");
+            };
+            disconnect |= messages.iter().any(|m| m == br#"{"type":"disconnect"}"#);
+        }
+        assert!(disconnect);
+    }
+    Ok(())
 }
 
 #[test]
@@ -228,6 +319,54 @@ use tokio::{
 };
 
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+#[test]
+fn v5_control_repairs_a_missing_first_chunk_on_one_coalesced_sack() -> Result<()> {
+    let (mut tx, mut rx) = establish(StreamMode::Headless, Route::Wan)?;
+    let start = Instant::now();
+    for message in [b"first".as_slice(), b"second", b"third"] {
+        tx.queue_reliable(ReliableStream::Control, message);
+    }
+    let burst = tx.poll_reliable(ReliableStream::Control, start, 3)?;
+    let ack_at = start + Duration::from_millis(15);
+    for packet in &burst[1..] {
+        assert!(matches!(rx.receive_at(packet, ack_at)?,
+            Received::Reliable(ReliableStream::Control, messages) if messages.is_empty()));
+    }
+    let ack = rx.poll_reliable(ReliableStream::Control, ack_at, 0)?;
+    assert_eq!(ack.len(), 1);
+    let now = start + Duration::from_millis(30);
+    tx.receive_at(&ack[0], now)?;
+    let retry = tx.poll_reliable(ReliableStream::Control, now, 0)?;
+    assert_eq!(retry.len(), 1, "the first gap must not wait for a timeout");
+    assert!(matches!(rx.receive_at(&retry[0], now)?,
+        Received::Reliable(ReliableStream::Control, messages)
+            if messages == [b"first".as_slice(), b"second", b"third"]));
+    assert!(matches!(rx.receive_at(&burst[0], now)?,
+        Received::Reliable(ReliableStream::Control, messages) if messages.is_empty()));
+    Ok(())
+}
+
+#[test]
+fn v5_control_lost_tail_has_one_bounded_probe_without_accelerating_bulk() -> Result<()> {
+    let (mut tx, mut rx) = establish(StreamMode::Headless, Route::Wan)?;
+    let start = Instant::now();
+    tx.record_rtt(Duration::from_millis(60));
+    for stream in [ReliableStream::Control, ReliableStream::Bulk] {
+        tx.queue_reliable(stream, b"lost tail");
+        let burst = tx.poll_reliable(stream, start, 1)?;
+        assert_eq!(burst.len(), 1);
+        assert!(tx.poll_reliable(stream, start + Duration::from_millis(75), 0)?.is_empty());
+    }
+    let at = start + Duration::from_millis(90);
+    let retry = tx.poll_reliable(ReliableStream::Control, at, 0)?;
+    assert_eq!(retry.len(), 1);
+    assert!(tx.poll_reliable(ReliableStream::Bulk, at, 0)?.is_empty());
+    assert!(tx.poll_reliable(ReliableStream::Control, start + Duration::from_millis(200), 0)?.is_empty());
+    assert!(matches!(rx.receive_at(&retry[0], at)?,
+        Received::Reliable(ReliableStream::Control, messages) if messages == [b"lost tail"]));
+    Ok(())
+}
 
 #[tokio::test]
 async fn offline_udp_group_and_one_time_pin() -> Result<()> {
@@ -383,6 +522,36 @@ fn loopback_candidate(port: u16) -> std::net::SocketAddrV4 {
     std::net::SocketAddrV4::new(LOOPBACK, port)
 }
 
+async fn gateway_recv(socket: &UdpSocket, bytes: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+    use std::io::ErrorKind;
+    loop {
+        match socket.recv_from(bytes).await {
+            // A delayed ICMP error for an earlier reply belongs to that peer,
+            // not to the next datagram on this shared, unconnected mock socket.
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused) => continue,
+            result => return result,
+        }
+    }
+}
+
+#[tokio::test]
+async fn mock_gateway_keeps_serving_after_a_peer_is_released() -> Result<()> {
+    // The mock gateway serves many peers on a single unconnected UDP socket.
+    // A final reply to a retired peer must not stop delivery to the winner.
+    let gateway = UdpSocket::bind((LOOPBACK, 0)).await?;
+    let live = UdpSocket::bind((LOOPBACK, 0)).await?;
+    let retired = UdpSocket::bind((LOOPBACK, 0)).await?;
+    let old = retired.local_addr()?;
+    drop(retired);
+    gateway.send_to(b"late reply", old).await?;
+    live.send_to(b"media", gateway.local_addr()?).await?;
+    let mut bytes = [0; 32];
+    let (n, source) = timeout(Duration::from_secs(1), gateway_recv(&gateway, &mut bytes)).await??;
+    assert_eq!(source, live.local_addr()?);
+    assert_eq!(&bytes[..n], b"media");
+    Ok(())
+}
+
 async fn nat_simulated_round(
     round: u64,
     sequential: bool,
@@ -433,6 +602,11 @@ async fn nat_simulated_round(
         .iter()
         .map(|sock| sock.local_addr().unwrap())
         .collect();
+    let public_by_local: HashMap<_, _> = addresses
+        .iter()
+        .copied()
+        .zip(public.iter().map(|socket| socket.local_addr().unwrap()))
+        .collect();
     let weak: Vec<Weak<UdpSocket>> = local.iter().map(Arc::downgrade).collect();
     let opened: Vec<_> = (0..SYMMETRIC_SOCKET_COUNT)
         .map(|_| Arc::new(AtomicBool::new(false)))
@@ -460,12 +634,25 @@ async fn nat_simulated_round(
         });
     }
     let ingress = gateway.clone();
+    let forwarded_media = Arc::new(AtomicBool::new(false));
+    let forwarded = forwarded_media.clone();
     actors.spawn(async move {
         let mut bytes = [0; 256];
-        while let Ok((count, addr)) = ingress.recv_from(&mut bytes).await {
+        loop {
+            let (count, addr) = match gateway_recv(&ingress, &mut bytes).await {
+                Ok(packet) => packet,
+                Err(error) => {
+                    eprintln!("mock NAT ingress stopped in round {round}: {error}");
+                    return;
+                }
+            };
             if let Some((public, opened)) = reverse.get(&addr) {
                 if opened.load(Ordering::Acquire) {
-                    let _ = public.send_to(&bytes[..count], cone_addr).await;
+                    let sent = public.send_to(&bytes[..count], cone_addr).await;
+                    if &bytes[..count] == b"media" {
+                        sent.expect("mock NAT media forwarding failed");
+                        forwarded.store(true, Ordering::Release);
+                    }
                 }
             }
         }
@@ -509,10 +696,8 @@ async fn nat_simulated_round(
             rand::rngs::OsRng,
         ),
     );
-    let Some(left) = left else {
-        return Ok(false);
-    };
-    let Some(right) = right else {
+    let (Some(left), Some(right)) = (left, right) else {
+        actors.shutdown().await;
         return Ok(false);
     };
     assert_eq!(left.kind, DirectKind::Birthday);
@@ -522,24 +707,36 @@ async fn nat_simulated_round(
         1
     );
     let winning_addr = right.winning_socket().local_addr()?;
-    for released in addresses.into_iter().filter(|addr| *addr != winning_addr) {
-        drop(
-            UdpSocket::bind(released)
-                .await
-                .context("losing NAT socket was not released")?,
-        );
-    }
+    assert_eq!(
+        left.remote_addr, public_by_local[&winning_addr],
+        "peers chose different mappings in round {round}, sequential={sequential}, extra_wave={extra_wave:?}"
+    );
+    assert_eq!(right.remote_addr, gateway.local_addr()?);
     right.send(b"media").await?;
     let mut bytes = [0; 256];
     timeout(Duration::from_secs(1), async {
         loop {
-            let n = left.recv(&mut bytes).await.unwrap();
+            let n = left.recv(&mut bytes).await?;
             if &bytes[..n] == b"media" {
-                break;
+                return Ok::<_, std::io::Error>(());
             }
         }
     })
-    .await?;
+    .await
+    .with_context(|| format!(
+        "media missing on agreed mapping in round {round}, sequential={sequential}, extra_wave={extra_wave:?}, forwarded={}",
+        forwarded_media.load(Ordering::Acquire)
+    ))??;
+    // The Weak check above proves ownership was released immediately. Stop
+    // delayed mock replies before reusing the addresses for the OS bind check.
+    actors.shutdown().await;
+    for released in addresses.into_iter().filter(|addr| *addr != winning_addr) {
+        drop(
+            UdpSocket::bind(released)
+                .await
+                .with_context(|| format!("losing NAT socket {released} was not released"))?,
+        );
+    }
     Ok(true)
 }
 
@@ -570,7 +767,7 @@ async fn nat3_to_nat4_loopback_with_sequential_and_random_mapping() -> Result<()
 use lumadesk_proto::turn::*;
 use std::sync::atomic::AtomicUsize;
 use strata_core::v5::relay::{
-    HotUpgradeController, MigratingRoute, TurnNode, TurnProtocol, TurnTransportRace,
+    next_upgrade, HotUpgradeController, MigratingRoute, TurnNode, TurnProtocol, TurnTransportRace,
     DIRECT_PROTECTION, UPGRADE_INTERVAL,
 };
 use tokio::{
@@ -737,15 +934,147 @@ async fn punch_lan_pair() -> Result<(
         )
     })
     .await??;
-    let left = left
-        .borrow()
-        .clone()
+    // The producer has already exited. Consume its final value exactly once.
+    let mut left_rx = Some(left);
+    let left = next_upgrade(&mut left_rx)
+        .await
         .context("missing controller upgrade event")?;
+    assert!(left_rx.is_none());
     let right = right
         .borrow()
         .clone()
         .context("missing host upgrade event")?;
     Ok((left, right))
+}
+
+#[tokio::test]
+async fn closed_upgrade_watch_is_retired_and_dropping_watch_stops_probe() -> Result<()> {
+    let (tx, rx) = watch::channel(None);
+    drop(tx);
+    let mut watch = Some(rx);
+    assert!(next_upgrade(&mut watch).await.is_none());
+    assert!(watch.is_none());
+    assert!(timeout(Duration::from_millis(10), next_upgrade(&mut watch)).await.is_err());
+
+    let (tx, rx) = watch::channel(None);
+    let job = tokio::spawn(HotUpgradeController::new(Clock::now(), Duration::ZERO).run(
+        std::future::pending,
+        |_| std::future::pending(),
+        tx,
+    ));
+    drop(rx);
+    timeout(Duration::from_secs(1), job).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn usable_turn_path_is_not_blocked_by_a_stalled_transport() -> Result<()> {
+    check_stalled_turn(TurnScenario::StalledHandshake).await
+}
+
+#[tokio::test]
+async fn losing_turn_allocation_is_released_during_measurement() -> Result<()> {
+    check_stalled_turn(TurnScenario::StalledProbes).await
+}
+
+#[tokio::test]
+async fn cancelling_turn_selection_releases_an_already_measured_candidate() -> Result<()> {
+    check_stalled_turn(TurnScenario::DirectWins).await
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TurnScenario {
+    StalledHandshake,
+    StalledProbes,
+    DirectWins,
+}
+
+async fn check_stalled_turn(scenario: TurnScenario) -> Result<()> {
+    let udp = UdpSocket::bind((LOOPBACK, 0)).await?;
+    let tcp = TcpListener::bind((LOOPBACK, 0)).await?;
+    let node = TurnNode {
+        host: LOOPBACK.to_string(),
+        username: MOCK_USER.into(),
+        password: MOCK_PASSWORD.into(),
+        udp_port: udp.local_addr()?.port(),
+        tcp_port: tcp.local_addr()?.port(),
+        tls_port: 0,
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    let udp_count = Arc::new(TurnCounters::default());
+    let count = udp_count.clone();
+    tasks.spawn(async move {
+        let mut bytes = [0; 2048];
+        while let Ok((length, addr)) = udp.recv_from(&mut bytes).await {
+            let response = mock_turn_reply(&bytes[..length], &count);
+            udp.send_to(&response, addr).await.unwrap();
+        }
+    });
+    let (released_tx, released_rx) = tokio::sync::oneshot::channel();
+    tasks.spawn(async move {
+        let (mut stalled, _) = tcp.accept().await.unwrap();
+        if scenario != TurnScenario::StalledProbes {
+            std::future::pending::<()>().await;
+        }
+        let count = TurnCounters::default();
+        let mut buffered = Vec::new();
+        let mut bytes = [0; 2048];
+        while let Ok(n) = stalled.read(&mut bytes).await {
+            if n == 0 {
+                return;
+            }
+            buffered.extend_from_slice(&bytes[..n]);
+            while let Some((frame, consumed)) = extract_turn_tcp_frame(&buffered) {
+                buffered.drain(..consumed);
+                let reply = mock_turn_reply(&frame, &count);
+                if count.release.load(Ordering::Relaxed) > 0 {
+                    let _ = released_tx.send(count.refresh.load(Ordering::Relaxed));
+                    return;
+                }
+                // Complete allocation, but never answer the latency probes.
+                if count.refresh.load(Ordering::Relaxed) == 0 {
+                    stalled.write_all(&reply).await.unwrap();
+                }
+            }
+        }
+    });
+    let race = TurnTransportRace {
+        custom: Some(node),
+        cloudflare: None,
+        transaction_timeout: Duration::from_secs(2),
+    };
+    let start = Clock::now();
+    if scenario == TurnScenario::DirectWins {
+        // The UDP candidate has finished all probes. A direct connection
+        // wins while selection is still allowing the stalled TCP arm time.
+        let activation = tokio::spawn(async move { race.activate(start - DIRECT_PROTECTION).await });
+        timeout(Duration::from_secs(1), async {
+            while udp_count.refresh.load(Ordering::Relaxed) < 20 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.context("UDP measurement did not complete")?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        activation.abort();
+        assert!(matches!(activation.await, Err(err) if err.is_cancelled()));
+        timeout(Duration::from_secs(1), async {
+            while udp_count.release.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.context("cancelled TURN winner was left allocated")?;
+        return Ok(());
+    }
+    let selected = race.activate(start).await?;
+    let elapsed = start.elapsed();
+    eprintln!("TURN with idle TCP and healthy UDP took {elapsed:?} including direct protection");
+    assert_eq!(selected.measurement.protocol, TurnProtocol::Udp);
+    assert_eq!(selected.measurement.received, selected.measurement.sent);
+    selected.release().await?;
+    assert!(elapsed >= DIRECT_PROTECTION);
+    assert!(elapsed < DIRECT_PROTECTION + Duration::from_secs(1));
+    if scenario == TurnScenario::StalledProbes {
+        assert!(timeout(Duration::from_secs(1), released_rx).await?? > 0);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -821,12 +1150,14 @@ async fn turn_udp_tcp_channelbind_downgrade_and_hot_upgrade() -> Result<()> {
         .await?;
     assert!(relay.channel_bind_disabled());
     let mut route = MigratingRoute::new(relay);
+    assert_eq!(route.active_relay_protocol(), Some(TurnProtocol::Tcp));
 
     for index in 0..32 {
         route.send(vec![index]).await?;
     }
     let (path, remote) = punch_lan_pair().await?;
     route.switch(path);
+    assert_eq!(route.active_relay_protocol(), None);
     for index in 0..32 {
         assert_eq!(
             timeout(Duration::from_secs(1), route.recv()).await??,
@@ -935,6 +1266,62 @@ fn mdns_metadata_recognizes_v5_and_legacy_records() -> Result<()> {
     assert!(
         matches!(legacy.metadata, DiscoveryIdentity::Legacy { host_id, .. } if host_id == "legacy-host")
     );
+    Ok(())
+}
+
+#[test]
+fn resume_after_complete_link_silence_refreshes_on_the_original_session() -> Result<()> {
+    // All clocks and packets stay in memory. Route selects the media budget,
+    // not a real LAN, WAN or relay. Count scheduled requests, not network RTT.
+    for route in [Route::Lan, Route::Wan, Route::Relay] {
+        for gap_ms in [2_000, 3_000, 5_000, 12_000] {
+            for dropped_requests in 0..=2 {
+                let (mut viewer, mut host) = establish(StreamMode::Stream, route)?;
+                let start = Instant::now();
+                let mut displayed = 0;
+                for packet in host.packetize_video(&test_frame(1, 7600, KEYFRAME))? {
+                    if let Received::Video(frame) = viewer.ingest(&packet, start)? {
+                        displayed = frame.metadata.frame_id;
+                    }
+                }
+                assert_eq!(displayed, 1);
+                // Lose the complete update. The sender has no more screen changes.
+                drop(host.packetize_video(&test_frame(2, 4400, 0))?);
+                let resume = start + Duration::from_millis(gap_ms);
+                let ping = host.poll_heartbeat(resume)?.unwrap();
+                viewer.ingest(&ping, resume)?;
+                let mut requests = 0;
+                let mut refreshed = None;
+                for delay in (0..=1500).step_by(10) {
+                    let now = resume + Duration::from_millis(delay);
+                    for packet in viewer.poll_runtime(now, 0, 0)?.datagrams {
+                        if UdpEnvelopeHeader::from_bytes(&packet.bytes)?.channel != UdpChannel::KeyframeReq {
+                            continue;
+                        }
+                        requests += 1;
+                        if requests <= dropped_requests {
+                            continue;
+                        }
+                        let Received::Rfi(refresh) = host.ingest(&packet.bytes, now)? else {
+                            panic!("expected an in-session refresh request");
+                        };
+                        assert_eq!(refresh.last_good_frame_id, None);
+                        let key = test_frame(3, 8100, KEYFRAME);
+                        for bytes in host.packetize_video(&key)? {
+                            if let Received::Video(frame) = viewer.ingest(&bytes, now)? {
+                                assert_eq!(frame.metadata.frame_id, 3);
+                                assert_eq!(frame.bytes, key.bytes);
+                                assert!(refreshed.replace(delay).is_none());
+                            }
+                        }
+                    }
+                }
+                assert_eq!(requests, dropped_requests + 1);
+                assert_eq!(refreshed, Some([150, 400, 900][dropped_requests]));
+                eprintln!("resume {route:?} gap_ms={gap_ms} lost_requests={dropped_requests} refresh_ms={}", refreshed.unwrap());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1101,17 +1488,26 @@ fn media_e_fec_loss_nacks_and_rfi() -> Result<()> {
         panic!("expected encoder RFI event");
     };
     assert_eq!(request.last_good_frame_id, Some(1));
-    let report = poll(&mut client, 501)?
-        .telemetry
-        .context("RFI report missing")?;
-    assert_eq!((report.nack_sent, report.rfi_sent), (2, 1));
-    eprintln!("E unrecoverable: NACK at 6ms and 26ms, RFI at 40ms (2× measured RTT sample), last good frame 1");
+    // A stalled event loop skips several deadlines. Issue just one full
+    // refresh on wake, and accept a late reply to the original reference.
+    let late = poll(&mut client, 501)?;
+    let mut refreshes = late.datagrams.iter()
+        .filter(|packet| channel(&packet.bytes) == UdpChannel::KeyframeReq);
+    let refresh = refreshes.next().context("missing late refresh")?;
+    assert!(refreshes.next().is_none());
+    assert!(matches!(host.receive(&refresh.bytes)?,
+        Received::Rfi(req) if req.last_good_frame_id.is_none()));
+    let report = late.telemetry.context("RFI report missing")?;
+    assert_eq!((report.nack_sent, report.rfi_sent), (2, 2));
+    eprintln!("E unrecoverable: NACKs at 6ms and 26ms, reference request at 40ms, one IDR request at 501ms");
     let resumed = test_frame(3, 600, 0);
     let output = host.packetize_rfi_video(&resumed, request)?;
     assert!(matches!(
         client.receive_at(&output[0], start + Duration::from_millis(502))?,
         Received::Video(frame) if frame == resumed
     ));
+    assert!(!poll(&mut client, 1002)?.datagrams.iter()
+        .any(|packet| channel(&packet.bytes) == UdpChannel::KeyframeReq));
 
     let (mut host, mut client) = establish(StreamMode::Stream, Route::Wan)?;
     let damaged = host.packetize_video(&test_frame(1, 8000, 0))?;
@@ -1131,6 +1527,171 @@ fn media_e_fec_loss_nacks_and_rfi() -> Result<()> {
     assert!(
         matches!(host.receive(&rfi.bytes)?, Received::Rfi(request) if request.last_good_frame_id.is_none())
     );
+    Ok(())
+}
+
+// Frame 4 starts at timestamp zero. Its redundant copy of frame 3 must
+// retain the pre-wrap timestamp even when the original packet arrives late.
+fn red_test_timestamp(sequence: u64) -> u32 {
+    (sequence as u32).wrapping_sub(4).wrapping_mul(480)
+}
+
+fn red_test_stream(count: u8) -> Result<(Session, Vec<Vec<u8>>)> {
+    let (client, mut host) = establish(StreamMode::Stream, Route::Wan)?;
+    let packets = (1..=count)
+        .map(|id| host.send_opus(red_test_timestamp(u64::from(id)), &[id]))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((client, packets))
+}
+
+fn deliver_red_packet(
+    client: &mut Session,
+    packet: &[u8],
+    at: Instant,
+    expected: &[u64],
+    buffer: &mut strata_core::v5::audio::AudioReorderBuffer,
+    played: &mut Vec<Vec<u8>>,
+) -> Result<()> {
+    let Received::Audio(frames) = client.receive_at(packet, at)? else {
+        panic!("expected audio");
+    };
+    assert_eq!(frames.len(), expected.len());
+    for (frame, &seq) in frames.into_iter().zip(expected) {
+        assert_eq!(frame.sequence, seq);
+        assert_eq!(frame.timestamp_48khz, red_test_timestamp(seq));
+        assert_eq!(frame.opus, [seq as u8]);
+        buffer.push(seq, frame.opus, at, |opus| played.push(opus.to_vec()));
+    }
+    Ok(())
+}
+
+#[test]
+fn red_reordered_packets_cross_timestamp_wrap_without_concealment() -> Result<()> {
+    let (mut client, packets) = red_test_stream(4)?;
+    let mut buf = strata_core::v5::audio::AudioReorderBuffer::default();
+    let mut played = Vec::new();
+    let start = Instant::now();
+    let reordered = start + Duration::from_millis(30);
+    deliver_red_packet(&mut client, &packets[0], start, &[1], &mut buf, &mut played)?;
+    assert_eq!(played, [vec![1]]);
+    deliver_red_packet(&mut client, &packets[3], reordered, &[3, 4], &mut buf, &mut played)?;
+    assert_eq!(played, [vec![1]]);
+    assert_eq!(buf.deadline(), Some(reordered + Duration::from_millis(16)));
+    let late = reordered + Duration::from_millis(4);
+    deliver_red_packet(&mut client, &packets[1], late, &[2], &mut buf, &mut played)?;
+    assert_eq!(played, [vec![1], vec![2], vec![3], vec![4]]);
+    deliver_red_packet(&mut client, &packets[2], late, &[], &mut buf, &mut played)?;
+    assert_eq!(buf.deadline(), None);
+    buf.flush_timeout(start + Duration::from_secs(1), |opus| played.push(opus.to_vec()));
+    assert_eq!(played, [vec![1], vec![2], vec![3], vec![4]]);
+    Ok(())
+}
+
+#[test]
+fn red_late_predecessor_does_not_extend_the_oldest_deadline_or_replay_plc() -> Result<()> {
+    let (mut client, packets) = red_test_stream(7)?;
+    let mut buf = strata_core::v5::audio::AudioReorderBuffer::default();
+    let mut played = Vec::new();
+    let start = Instant::now();
+    let first_gap = start + Duration::from_millis(50);
+    let due = first_gap + Duration::from_millis(16);
+    deliver_red_packet(&mut client, &packets[0], start, &[1], &mut buf, &mut played)?;
+    deliver_red_packet(&mut client, &packets[5], first_gap, &[5, 6], &mut buf, &mut played)?;
+    assert_eq!(buf.deadline(), Some(due));
+    let earlier_seq = first_gap + Duration::from_millis(15);
+    deliver_red_packet(&mut client, &packets[4], earlier_seq, &[4], &mut buf, &mut played)?;
+    assert_eq!(buf.deadline(), Some(due));
+    buf.flush_timeout(due - Duration::from_micros(1), |opus| played.push(opus.to_vec()));
+    assert_eq!(played, [vec![1]]);
+    buf.flush_timeout(due, |opus| played.push(opus.to_vec()));
+    assert_eq!(played, [vec![1], vec![], vec![], vec![4], vec![5], vec![6]]);
+    assert_eq!(buf.deadline(), None);
+    // RED can still recover 2 and 3, but their slots have already been concealed.
+    let late = due + Duration::from_millis(1);
+    deliver_red_packet(&mut client, &packets[2], late, &[2, 3], &mut buf, &mut played)?;
+    deliver_red_packet(&mut client, &packets[6], late, &[7], &mut buf, &mut played)?;
+    buf.flush_timeout(start + Duration::from_secs(1), |opus| played.push(opus.to_vec()));
+    assert_eq!(played, [vec![1], vec![], vec![], vec![4], vec![5], vec![6], vec![7]]);
+    assert_eq!(buf.deadline(), None);
+    Ok(())
+}
+
+#[test]
+fn pacing_late_position_cannot_undo_hide_or_discard_a_shape() -> Result<()> {
+    let (mut sender, mut receiver) = establish(StreamMode::Stream, Route::Wan)?;
+    let pos = |cursor_seq, shape_id| lumadesk_proto::media::CursorPosPacket {
+        cursor_seq, shape_id, x_norm: 50, y_norm: 42,
+    };
+    let old = sender.send_cursor(pos(120, 42))?;
+    let shape = CursorShape {
+        id: 42, width: 64, height: 64, hotspot_x: 1, hotspot_y: 2, rgba_deflate: vec![7; 3000],
+    };
+    let pieces = sender.send_cursor_shape(&shape)?;
+    let hide = sender.send_cursor(pos(121, 0))?;
+    assert!(matches!(receiver.receive(&hide)?, Received::Cursor(p) if p.shape_id == 0));
+    assert!(matches!(receiver.receive(&old)?, Received::Pending));
+    for (i, part) in pieces.iter().enumerate().rev() {
+        match receiver.receive(part)? {
+            Received::Pending if i != 0 => {}
+            Received::CursorShape(s) if i == 0 && s == shape => {}
+            _ => anyhow::bail!("position and shape ordering must be independent"),
+        }
+    }
+    // Restarting capture can reset cursor_seq without changing the session.
+    let fresh = sender.send_cursor(pos(1, 42))?;
+    assert!(matches!(receiver.receive(&fresh)?, Received::Cursor(p) if p == pos(1, 42)));
+    Ok(())
+}
+
+#[test]
+fn cursor_content_ids_can_decrease_and_old_fragments_cannot_replace_a_new_shape() -> Result<()> {
+    let (mut sender, mut receiver) = establish(StreamMode::Stream, Route::Wan)?;
+    let shape = |id, pixel| CursorShape {
+        id,
+        width: 128,
+        height: 128,
+        hotspot_x: 3,
+        hotspot_y: 7,
+        rgba_deflate: vec![pixel; 3141],
+    };
+    let arrow = shape(901, 11);
+    let beam = shape(100, 22);
+    let mut deliver = |packet: &[u8]| -> Result<Option<CursorShape>> {
+        match receiver.receive(packet)? {
+            Received::CursorShape(value) => Ok(Some(value)),
+            Received::Pending => Ok(None),
+            _ => anyhow::bail!("unexpected cursor event"),
+        }
+    };
+    let old = sender.send_cursor_shape(&arrow)?;
+    let new = sender.send_cursor_shape(&beam)?;
+    assert!(old.len() > 1);
+    assert!(deliver(&old[0])?.is_none());
+    assert!(deliver(new.last().unwrap())?.is_none());
+    for packet in &old[1..] {
+        assert!(deliver(packet)?.is_none());
+    }
+    for (i, packet) in new[..new.len() - 1].iter().enumerate().rev() {
+        assert_eq!(deliver(packet)?, (i == 0).then(|| beam.clone()));
+    }
+    // A fresh transmission of a cached ID is valid after client-side eviction.
+    for next in [&beam, &arrow, &beam] {
+        let frames = sender.send_cursor_shape(next)?;
+        for (i, packet) in frames.iter().enumerate().rev() {
+            assert_eq!(deliver(packet)?, (i == 0).then(|| next.clone()));
+        }
+    }
+    // Missing fragments of one transmission cannot be filled by an older one.
+    let earlier = sender.send_cursor_shape(&beam)?;
+    let current = sender.send_cursor_shape(&beam)?;
+    assert!(deliver(&earlier[0])?.is_none());
+    for packet in &current[1..] {
+        assert!(deliver(packet)?.is_none());
+    }
+    for packet in &earlier[1..] {
+        assert!(deliver(packet)?.is_none());
+    }
+    assert_eq!(deliver(&current[0])?, Some(beam));
     Ok(())
 }
 

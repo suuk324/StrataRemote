@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use session_runner::{
     decode_identity_from_b64, parse_input_json, run_network_diagnostics, run_v5_session,
-    CallbackSink, ConnectOptions, FfiCallbacks, GroupContextSnapshot, SessionCommand,
+    CallbackSink, ConnectOptions, FfiCallbacks, GroupContextSnapshot, SessionCommand, SessionInbox,
     EVENT_DEVICES, EVENT_HUB_STATUS, EVENT_STATE, EVENT_WORKER_TEST,
 };
 pub use session_runner::EVENT_GAMEPAD_HAPTICS;
@@ -98,6 +98,8 @@ impl Drop for StrataGroupHandle {
 
 pub struct StrataRtcHandle {
     cmd_tx: mpsc::Sender<SessionCommand>,
+    stop: Arc<tokio::sync::Notify>,
+    network_changed: Arc<tokio::sync::Notify>,
     task: Option<tokio::task::JoinHandle<()>>,
     alive: Arc<AtomicBool>,
 }
@@ -105,9 +107,19 @@ pub struct StrataRtcHandle {
 impl Drop for StrataRtcHandle {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
-        let _ = self.cmd_tx.try_send(SessionCommand::Disconnect);
-        if let Some(t) = self.task.take() {
-            t.abort();
+        self.stop.notify_one();
+        // Mobile bridges destroy the handle immediately after disconnect.
+        // Disable callbacks first, then let the session flush its close packet
+        // without blocking the caller or keeping a hung transport indefinitely.
+        if let Some(mut task) = self.task.take() {
+            runtime().spawn(async move {
+                if tokio::time::timeout(std::time::Duration::from_millis(300), &mut task)
+                    .await
+                    .is_err()
+                {
+                    task.abort();
+                }
+            });
         }
     }
 }
@@ -215,9 +227,14 @@ fn spawn_session_with_options(
         }),
     );
 
-    let task = runtime().spawn(run_v5_session(opts, group_ctx, cmd_rx, sink));
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let inbox = SessionInbox::new(cmd_rx, stop.clone());
+    let network_changed = inbox.network_notifier();
+    let task = runtime().spawn(run_v5_session(opts, group_ctx, inbox, sink));
     Box::into_raw(Box::new(StrataRtcHandle {
         cmd_tx,
+        stop,
+        network_changed,
         task: Some(task),
         alive,
     }))
@@ -678,7 +695,7 @@ pub extern "C" fn strata_rtc_disconnect(handle: *mut StrataRtcHandle) {
         return;
     }
     let rtc = unsafe { &*handle };
-    let _ = rtc.cmd_tx.try_send(SessionCommand::Disconnect);
+    rtc.stop.notify_one();
 }
 
 #[no_mangle]
@@ -687,7 +704,7 @@ pub extern "C" fn strata_rtc_network_changed(handle: *mut StrataRtcHandle) {
         return;
     }
     let rtc = unsafe { &*handle };
-    let _ = rtc.cmd_tx.try_send(SessionCommand::NetworkChanged);
+    rtc.network_changed.notify_one();
 }
 
 #[no_mangle]

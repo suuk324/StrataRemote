@@ -65,10 +65,16 @@ pub struct TurnRelay {
     refresh_at: Instant,
     bind_at: Instant,
     maintenance: Option<Request>,
+    release_attempted: bool,
     packet: [u8; 4096],
 }
 
 impl TurnRelay {
+    #[cfg(test)]
+    pub(crate) fn next_refresh(&self) -> Instant {
+        self.refresh_at
+    }
+
     pub(super) fn uses_stream(&self) -> bool {
         self.socket.reliable()
     }
@@ -155,6 +161,7 @@ impl TurnRelay {
             refresh_at: now + renew_in(lifetime_secs),
             bind_at: now + CHANNEL_REFRESH,
             maintenance: None,
+            release_attempted: false,
             packet: [0; 4096],
         };
         ensure!(
@@ -296,6 +303,24 @@ impl TurnRelay {
         }
         Ok(())
     }
+
+    fn release_once(&mut self) -> bool {
+        if std::mem::replace(&mut self.release_attempted, true) {
+            return false;
+        }
+        let request = build_refresh_request(&new_tx_id(), 0, &self.auth.context());
+        self.socket.send(&request).is_ok()
+    }
+
+    /// Normal close only. Cancellation and failed setup must never wait for replies.
+    pub(super) fn finish(mut self) {
+        if self.release_once() {
+            #[cfg(feature = "controller-wan")]
+            if let TurnSocket::Stream(stream) = &mut self.socket {
+                stream.drain_on_close();
+            }
+        }
+    }
 }
 
 fn copy_payload(data: &[u8], output: &mut [u8]) -> Option<usize> {
@@ -308,8 +333,7 @@ fn copy_payload(data: &[u8], output: &mut [u8]) -> Option<usize> {
 
 impl Drop for TurnRelay {
     fn drop(&mut self) {
-        let request = build_refresh_request(&new_tx_id(), 0, &self.auth.context());
-        let _ = self.socket.send(&request);
+        self.release_once();
     }
 }
 

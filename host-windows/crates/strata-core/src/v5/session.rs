@@ -4,13 +4,13 @@ use std::{
 };
 
 use anyhow::{ensure, Result};
-use lumadesk_proto::arq::{ArqPacket, ArqStreamEngine, ARQ_HEADER_LEN};
+use lumadesk_proto::arq::{ArqClass, ArqPacket, ArqStreamEngine, ARQ_HEADER_LEN};
 use lumadesk_proto::crypto::{random_bytes, ReplayWindow, DIRECTION_C2S, DIRECTION_S2C};
 use lumadesk_proto::{
     fec::{decode_missing_data, encode_parity},
     media::{
         decode_input_batch, encode_input_batch, open_udp_packet, seal_udp_packet, CursorPosPacket,
-        InputEvent, NackBitmapPacket, UdpChannel, VideoCodecId, UDP_HEADER_LEN,
+        InputEvent, NackBitmapPacket, UdpChannel, VideoCodecId, MAX_CURSOR_PACKET, UDP_HEADER_LEN,
     },
 };
 
@@ -21,6 +21,9 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(8);
 const OVERHEAD: usize = UDP_HEADER_LEN + 16;
 const ARQ_FRAGMENT_HEADER: usize = 14;
 pub const TELEMETRY_INTERVAL: Duration = Duration::from_millis(500);
+// Host status normally arrives every 500 ms, even on a static desktop.
+const LINK_SILENCE: Duration = Duration::from_secs(2);
+const RESUME_GRACE: Duration = Duration::from_millis(150);
 pub const NACK_DELAY: Duration = Duration::from_millis(6);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,6 +111,7 @@ pub struct Session {
     video: Option<VideoState>,
     red: AudioRed,
     cursor: Option<CursorAssembly>,
+    last_cursor_position_seq: Option<u64>,
     outgoing: VecDeque<PacedPacket>,
     arq_fragments: [HashMap<u64, ArqFragments>; 2],
     metrics: Measurements,
@@ -123,6 +127,12 @@ impl Session {
         role: Role,
         keys: SessionKeys,
     ) -> Self {
+        let ceiling = route.mtu() - OVERHEAD - ARQ_HEADER_LEN;
+        let mut bulk = ArqStreamEngine::with_class(ReliableStream::Bulk as u8, ArqClass::Bulk)
+            .with_chunk_payload(ceiling);
+        // Preserve v5's existing bulk window and per-poll byte quota. Only its
+        // retransmission policy should change, not high-RTT file throughput.
+        bulk.set_max_window(64);
         Self {
             id: u32::from_le_bytes(id[..4].try_into().expect("session ID prefix")),
             mode,
@@ -131,15 +141,15 @@ impl Session {
             keys,
             tx_seq: [0; 32],
             rx: std::array::from_fn(|_| ReplayWindow::new()),
-            control: ArqStreamEngine::new(ReliableStream::Control as u8)
-                .with_chunk_payload(route.mtu() - OVERHEAD - ARQ_HEADER_LEN),
-            bulk: ArqStreamEngine::new(ReliableStream::Bulk as u8)
-                .with_chunk_payload(route.mtu() - OVERHEAD - ARQ_HEADER_LEN),
+            control: ArqStreamEngine::with_class(ReliableStream::Control as u8, ArqClass::Interactive)
+                .with_chunk_payload(ceiling),
+            bulk,
             next_heartbeat: None,
             pending_heartbeat: None,
             video: (mode == StreamMode::Stream).then(VideoState::default),
             red: AudioRed::default(),
             cursor: None,
+            last_cursor_position_seq: None,
             outgoing: VecDeque::new(),
             arq_fragments: std::array::from_fn(|_| HashMap::new()),
             metrics: Measurements::new(Instant::now()),
@@ -162,20 +172,36 @@ impl Session {
 
     pub fn set_route_at(&mut self, route: Route, now: Instant) {
         if self.route != route {
-            self.pending_heartbeat = None;
-            self.next_heartbeat = None;
-            let ceiling = route.mtu() - OVERHEAD - ARQ_HEADER_LEN;
-            self.control.set_chunk_payload(ceiling);
-            self.bulk.set_chunk_payload(ceiling);
-            self.outgoing
-                .retain(|packet| packet.bytes.len() <= route.mtu());
-            self.peer_loss = None;
-            self.metrics.start = now;
-            self.metrics.frames = 0;
-            self.metrics.wire_bytes = 0;
-            self.metrics.rtt = None;
-            self.metrics.jitter_ms = None;
-            self.metrics.loss = None;
+            self.path_changed_at(route, now);
+        }
+    }
+
+    /// An authenticated handover can change the path even within one route class.
+    /// Keep stream state, media metadata and cumulative repair counters.
+    pub fn path_changed_at(&mut self, route: Route, now: Instant) {
+        self.pending_heartbeat = None;
+        self.next_heartbeat = None;
+        let ceiling = route.mtu() - OVERHEAD - ARQ_HEADER_LEN;
+        for stream in [&mut self.control, &mut self.bulk] {
+            stream.set_chunk_payload(ceiling);
+            stream.reset_path_timing();
+        }
+        self.outgoing.retain(|packet| packet.bytes.len() <= route.mtu());
+        self.peer_loss = None;
+        self.metrics.start = now;
+        self.metrics.frames = 0;
+        self.metrics.wire_bytes = 0;
+        self.metrics.rtt = None;
+        self.metrics.jitter_ms = None;
+        self.metrics.loss = None;
+        self.metrics.missing_shards = 0;
+        self.metrics.total_shards = 0;
+        if let Some(video) = &mut self.video {
+            // A frame straddling two paths can still be recovered, but its
+            // missing shards cannot be attributed to the new path.
+            for frame in &mut video.pending {
+                frame.crossed_paths = true;
+            }
         }
         self.route = route;
     }
@@ -270,6 +296,30 @@ impl Session {
         self.stream(stream).queue_message(payload);
     }
 
+    /// Allow one more bulk message while at most one window is waiting to be sent.
+    pub fn can_accept_bulk(&self) -> bool {
+        self.bulk.pending_count() <= self.bulk.max_window
+    }
+
+    /// One final best-effort burst. SessionClose can reach the host even if
+    /// earlier reliable control segments are missing. Do not drain bulk data.
+    pub fn disconnect_packets(&mut self) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        if let Ok(close) = self.send_realtime(UdpChannel::SessionClose, b"controller_disconnect") {
+            packets.push(close);
+        }
+        self.queue_reliable(ReliableStream::Control, br#"{"type":"disconnect"}"#);
+        if let Ok(control) = self.poll_reliable_bytes(
+            ReliableStream::Control,
+            Instant::now(),
+            usize::MAX,
+            MAX_BURST_BYTES,
+        ) {
+            packets.extend(control);
+        }
+        packets
+    }
+
     pub fn poll_reliable(
         &mut self,
         stream: ReliableStream,
@@ -296,17 +346,40 @@ impl Session {
             self.rx[header.channel as usize].check_and_accept(header.seq),
             "replayed v5 datagram"
         );
+        let received = self.decode_payload(header.channel, header.seq, payload, now)?;
         self.metrics.wire_bytes += datagram.len() as u64;
+        // An entire update can vanish without leaving an incomplete frame.
+        // Arm one refresh only when authenticated traffic actually resumes.
+        if let Some(video) = &mut self.video {
+            if header.channel == UdpChannel::SessionClose || matches!(received, Received::Video(_)) {
+                video.resume_due = None;
+            } else if matches!(self.role, Role::Controller)
+                && video.last_good.is_some()
+                && now.saturating_duration_since(self.last_rx_at) >= LINK_SILENCE
+            {
+                video.resume_due = Some(now + RESUME_GRACE);
+            }
+        }
         self.last_rx_at = now;
+        Ok(received)
+    }
+
+    fn decode_payload(
+        &mut self,
+        channel: UdpChannel,
+        seq: u64,
+        payload: Vec<u8>,
+        now: Instant,
+    ) -> Result<Received> {
         if !matches!(
-            header.channel,
+            channel,
             UdpChannel::ReliableControl | UdpChannel::ReliableBulk
         ) {
-            return self.receive_media(header.channel, payload, now);
+            return self.receive_media(channel, seq, payload, now);
         }
         let decoded;
         let body = if payload.first() == Some(&0) {
-            let Some(reassembled) = self.accept_arq_fragment(header.channel, &payload)? else {
+            let Some(reassembled) = self.accept_arq_fragment(channel, &payload)? else {
                 return Ok(Received::Pending);
             };
             decoded = reassembled;
@@ -321,12 +394,12 @@ impl Session {
             _ => anyhow::bail!("invalid v5 reliable stream"),
         };
         ensure!(
-            header.channel == stream.channel(),
+            channel == stream.channel(),
             "reliable channel/stream mismatch"
         );
         Ok(Received::Reliable(
             stream,
-            self.stream(stream).on_receive(packet),
+            self.stream(stream).on_receive_at(packet, now),
         ))
     }
 }
@@ -337,6 +410,7 @@ const BLOCK_DATA: usize = 64;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const VIDEO_WINDOW: usize = 3;
 const MAX_NACKS: u8 = 2;
+const MAX_TIMED_IDR_REQUESTS: u8 = 3;
 const NACK_TAG: &[u8; 2] = b"N5";
 const RFI_TAG: &[u8; 2] = b"R5";
 const LOSS_TAG: &[u8; 2] = b"L5";
@@ -345,7 +419,6 @@ const INPUT_TAG: &[u8; 2] = b"I5";
 const CURSOR_TAG: &[u8; 2] = b"C5";
 const SHAPE_TAG: &[u8; 2] = b"S5";
 const SHAPE_HEADER: usize = 22;
-const MAX_SHAPE_BYTES: usize = 96 * 1024;
 const OPUS_PT: u8 = 111;
 
 pub const KEYFRAME: u8 = 1 << 0;
@@ -558,6 +631,7 @@ pub struct CursorShape {
 }
 
 struct CursorAssembly {
+    first_seq: u64,
     shape: CursorShape,
     extent: usize,
     fragments: Vec<Option<Vec<u8>>>,
@@ -816,6 +890,7 @@ impl VideoBlock {
 struct PartialVideo {
     header: VideoHeader,
     blocks: Vec<Option<VideoBlock>>,
+    crossed_paths: bool,
     progress: Instant,
     detected: Option<Instant>,
     last_nack: Option<Instant>,
@@ -827,6 +902,7 @@ impl PartialVideo {
         Self {
             header,
             blocks: (0..header.blocks()).map(|_| None).collect(),
+            crossed_paths: false,
             progress: now,
             detected: None,
             last_nack: None,
@@ -835,6 +911,9 @@ impl PartialVideo {
     }
 
     fn loss(&self) -> (usize, usize) {
+        if self.crossed_paths {
+            return (0, 0);
+        }
         let mut missing = 0;
         let mut total = 0;
         for (index, block) in self.blocks.iter().enumerate() {
@@ -901,9 +980,34 @@ struct VideoState {
     tx_history: VecDeque<EncodedVideo>,
     last_good: Option<u32>,
     retired: Option<u32>,
+    resume_due: Option<Instant>,
     rfi_at: Option<Instant>,
     rfi_started_at: Option<Instant>,
     rfi_last_good_attempts: u8,
+    rfi_idr_attempts: u8,
+}
+
+impl VideoState {
+    // An IDR can be much larger than a predictive frame. Give the encoder
+    // and pacer time to deliver it before requesting another full refresh.
+    fn rfi_interval(&self, rtt: Duration) -> Duration {
+        let floor_ms = match self.rfi_idr_attempts {
+            0 => 0,
+            1 => 250,
+            2 => 500,
+            _ => 1000,
+        };
+        rtt.max(Duration::from_millis(floor_ms))
+    }
+
+    // A lost repair request may be the last datagram on a static desktop.
+    // Stop autonomous retries after the bounded burst. Further evidence of
+    // loss can still trigger a rate-limited request in receive_video.
+    fn rfi_deadline(&self, rtt: Duration) -> Option<Instant> {
+        let sent = self.rfi_at?;
+        (self.rfi_idr_attempts < MAX_TIMED_IDR_REQUESTS)
+            .then(|| sent + self.rfi_interval(rtt).max(Duration::from_millis(80)))
+    }
 }
 
 fn later(frame: u32, earlier: u32) -> bool {
@@ -1077,7 +1181,7 @@ impl Session {
     pub fn send_cursor_shape(&mut self, shape: &CursorShape) -> Result<Vec<Vec<u8>>> {
         ensure!(
             !shape.rgba_deflate.is_empty()
-                && shape.rgba_deflate.len() <= MAX_SHAPE_BYTES
+                && shape.rgba_deflate.len() <= MAX_CURSOR_PACKET
                 && shape.width > 0
                 && shape.height > 0,
             "invalid cursor shape"
@@ -1103,7 +1207,7 @@ impl Session {
             .collect()
     }
 
-    fn receive_shape(&mut self, bytes: &[u8]) -> Result<Received> {
+    fn receive_shape(&mut self, bytes: &[u8], seq: u64) -> Result<Received> {
         ensure!(bytes.len() > SHAPE_HEADER, "truncated cursor shape");
         let id = read_u32(bytes, 2);
         let len = read_u32(bytes, 14) as usize;
@@ -1111,17 +1215,19 @@ impl Session {
         let index = read_u16(bytes, 20) as usize;
         let part = &bytes[SHAPE_HEADER..];
         ensure!(
-            (1..=MAX_SHAPE_BYTES).contains(&len)
+            (1..=MAX_CURSOR_PACKET).contains(&len)
                 && capacity == Route::Relay.mtu() - OVERHEAD - SHAPE_HEADER
                 && index < len.div_ceil(capacity)
                 && part.len() == (len - index * capacity).min(capacity),
             "invalid cursor fragment"
         );
-        if self
-            .cursor
-            .as_ref()
-            .is_some_and(|cursor| cursor.shape.id != id && !later(id, cursor.shape.id))
-        {
+        // IDs are content hashes. send_cursor_shape emits consecutive packets
+        // on this channel, so every fragment identifies the same transmission
+        // even when it arrives out of order or a cached ID is sent again.
+        let first_seq = seq
+            .checked_sub(index as u64)
+            .ok_or_else(|| anyhow::anyhow!("invalid cursor fragment sequence"))?;
+        if self.cursor.as_ref().is_some_and(|cursor| first_seq < cursor.first_seq) {
             return Ok(Received::Pending);
         }
         let shape = CursorShape {
@@ -1139,9 +1245,10 @@ impl Session {
         if self
             .cursor
             .as_ref()
-            .is_none_or(|cursor| cursor.shape.id != id)
+            .is_none_or(|cursor| cursor.first_seq != first_seq)
         {
             self.cursor = Some(CursorAssembly {
+                first_seq,
                 shape: shape.clone(),
                 extent: len,
                 fragments: vec![None; len.div_ceil(capacity)],
@@ -1312,6 +1419,7 @@ impl Session {
     fn receive_media(
         &mut self,
         channel: UdpChannel,
+        seq: u64,
         payload: Vec<u8>,
         now: Instant,
     ) -> Result<Received> {
@@ -1324,9 +1432,16 @@ impl Session {
                 Ok(Received::Input(decode_input_batch(&payload[2..])?))
             }
             UdpChannel::CursorPos if payload.starts_with(CURSOR_TAG) => {
-                Ok(Received::Cursor(CursorPosPacket::decode(&payload[2..])?))
+                // Positions supersede each other. Shape fragments on this same
+                // channel must still be assembled independently in any order.
+                let position = CursorPosPacket::decode(&payload[2..])?;
+                if self.last_cursor_position_seq.is_some_and(|last| seq <= last) {
+                    return Ok(Received::Pending);
+                }
+                self.last_cursor_position_seq = Some(seq);
+                Ok(Received::Cursor(position))
             }
-            UdpChannel::CursorPos if payload.starts_with(SHAPE_TAG) => self.receive_shape(&payload),
+            UdpChannel::CursorPos if payload.starts_with(SHAPE_TAG) => self.receive_shape(&payload, seq),
             UdpChannel::NackBitmap if payload.starts_with(NACK_TAG) => {
                 self.retransmit_video(&payload[2..])?;
                 Ok(Received::Pending)
@@ -1463,6 +1578,7 @@ impl Session {
             video.rfi_at = None;
             video.rfi_started_at = None;
             video.rfi_last_good_attempts = 0;
+            video.rfi_idr_attempts = 0;
             video.last_good = Some(id);
         }
         self.metrics.frames += 1;
@@ -1517,7 +1633,6 @@ impl Session {
 
     fn queue_rfi(&mut self, last_good_frame_id: Option<u32>, now: Instant) -> Result<()> {
         let (_, rtt, _) = self.recovery_timing();
-        let retry = rtt.max(NACK_DELAY);
         let idr_escalate_after = rtt
             .saturating_mul(2)
             .clamp(Duration::from_millis(180), Duration::from_millis(450));
@@ -1527,7 +1642,7 @@ impl Session {
             .expect("video recovery only in stream mode");
         if video
             .rfi_at
-            .is_some_and(|sent| now.saturating_duration_since(sent) < retry)
+            .is_some_and(|sent| now.saturating_duration_since(sent) < video.rfi_interval(rtt))
         {
             return Ok(());
         }
@@ -1536,7 +1651,7 @@ impl Session {
             Some(id) => {
                 let timed_out = now.saturating_duration_since(started_at) >= idr_escalate_after;
                 let attempts_exhausted = video.rfi_last_good_attempts >= 2;
-                if timed_out || attempts_exhausted {
+                if timed_out || attempts_exhausted || video.rfi_idr_attempts > 0 {
                     None
                 } else {
                     video.rfi_last_good_attempts = video.rfi_last_good_attempts.saturating_add(1);
@@ -1549,6 +1664,8 @@ impl Session {
         let mut payload = RFI_TAG.to_vec();
         if let Some(id) = effective_last_good {
             payload.extend(id.to_le_bytes());
+        } else {
+            video.rfi_idr_attempts = video.rfi_idr_attempts.saturating_add(1);
         }
         let bytes = self.seal(UdpChannel::KeyframeReq, &payload)?;
         self.outgoing.push_front(PacedPacket {
@@ -1606,7 +1723,10 @@ impl Session {
         });
         video.retired = latest_retired;
         let last_good = video.last_good;
-        if rfi {
+        if video.resume_due.is_some_and(|due| now >= due) {
+            video.resume_due = None;
+            self.queue_rfi(None, now)?;
+        } else if rfi || video.rfi_deadline(retry).is_some_and(|due| now >= due) {
             self.queue_rfi(last_good, now)?;
         }
         let per_packet = (self.route.mtu() - OVERHEAD - NACK_TAG.len()) / 14;
@@ -1625,6 +1745,19 @@ impl Session {
         Ok(())
     }
 
+    /// Next wake for event-driven clients. Keep a small gap between bursts
+    /// when more data is ready than fits into one poll. An idle stream never
+    /// causes a periodic wake. Paced hosts supply their own ARQ interval.
+    pub fn next_client_deadline(&self, now: Instant) -> Instant {
+        let mut deadline = self.next_runtime_deadline();
+        for stream in [&self.control, &self.bulk] {
+            if let Some(due) = stream.next_transmit_deadline(now) {
+                deadline = deadline.min(due.max(now + Duration::from_millis(2)));
+            }
+        }
+        deadline
+    }
+
     /// The event loop should arm this deadline in addition to its ARQ poll cadence.
     pub fn next_runtime_deadline(&self) -> Instant {
         let (first, retry, expire) = self.recovery_timing();
@@ -1632,6 +1765,12 @@ impl Session {
             .heartbeat_deadline()
             .min(self.metrics.start + TELEMETRY_INTERVAL);
         if let Some(video) = &self.video {
+            if let Some(due) = video.resume_due {
+                deadline = deadline.min(due);
+            }
+            if let Some(due) = video.rfi_deadline(retry) {
+                deadline = deadline.min(due);
+            }
             for frame in &video.pending {
                 let detected = frame.detected.unwrap_or(frame.progress);
                 let expires = detected + expire;
@@ -1846,7 +1985,7 @@ impl Session {
                     }
                 }
                 Some(message) = ingress.control.recv() => self.queue_reliable(ReliableStream::Control, &message),
-                Some(message) = ingress.bulk.recv(), if self.bulk.pending_count() <= self.bulk.max_window => {
+                Some(message) = ingress.bulk.recv(), if self.can_accept_bulk() => {
                     self.queue_reliable(ReliableStream::Bulk, &message);
                 }
                 prepared = async {
@@ -1944,6 +2083,202 @@ mod tests {
                 _ => panic!("expected RFI"),
             })
             .collect()
+    }
+
+    #[test]
+    fn retention_bulk_resumes_on_same_session_after_acks() -> Result<()> {
+        let (mut host, mut client) = make_pair();
+        let now = Instant::now();
+        let bulk = ReliableStream::Bulk;
+        // Approximate one base64-encoded 64 KiB download chunk on the wire.
+        let chunk = vec![b'a'; 88 * 1024];
+        assert!(host.can_accept_bulk());
+        host.queue_reliable(bulk, &chunk);
+        let first_window = host.poll_reliable(bulk, now, usize::MAX)?;
+        assert_eq!(first_window.len(), host.bulk.max_window);
+        assert!(host.can_accept_bulk());
+        host.queue_reliable(bulk, &chunk);
+        assert!(!host.can_accept_bulk());
+        assert!(host.poll_reliable(bulk, now, usize::MAX)?.is_empty());
+
+        host.queue_reliable(ReliableStream::Control, b"status");
+        let control = host.poll_reliable(ReliableStream::Control, now, 1)?;
+        assert!(matches!(
+            client.receive_at(&control[0], now)?,
+            Received::Reliable(ReliableStream::Control, messages) if messages == [b"status".to_vec()]
+        ));
+        assert!(!host.can_accept_bulk());
+
+        let mut delivered = Vec::new();
+        let mut packets = first_window;
+        while !packets.is_empty() {
+            for packet in packets {
+                if let Received::Reliable(ReliableStream::Bulk, messages) =
+                    client.receive_at(&packet, now)?
+                {
+                    delivered.extend(messages);
+                }
+            }
+            for ack in client.poll_reliable(bulk, now, 0)? {
+                host.receive_at(&ack, now)?;
+            }
+            packets = host.poll_reliable(bulk, now, usize::MAX)?;
+        }
+        assert_eq!(delivered, [chunk.clone(), chunk]);
+        assert!(host.can_accept_bulk());
+        Ok(())
+    }
+
+    #[test]
+    fn link_change_discards_the_old_loss_window_and_rtt_without_losing_data() {
+        let (mut host, mut client) = make_pair();
+        let start = Instant::now();
+        client.metrics.observe_loss(2, 4);
+        client.metrics.fec_recovered = 7;
+        client.record_rtt(Duration::from_millis(340));
+        client.queue_reliable(ReliableStream::Control, b"before");
+        client.set_route_at(Route::Lan, start);
+        host.set_route_at(Route::Lan, start);
+        client.metrics.observe_loss(0, 4);
+        client.record_rtt(Duration::from_millis(12));
+        let out = client.poll_runtime(start + TELEMETRY_INTERVAL, 1500, 0).unwrap();
+        let report = out.telemetry.unwrap();
+        assert_eq!(report.loss_pct, Some(0.0));
+        assert_eq!(report.rtt_ms, Some(12.0));
+        assert_eq!(report.jitter_ms, None);
+        assert_eq!(report.fec_recovered, 7);
+        assert_eq!(client.control.rto, Duration::from_millis(36));
+        assert_eq!(client.bulk.rto, Duration::from_millis(60));
+        assert!(out.datagrams.into_iter().any(|p| matches!(
+            host.receive(&p.bytes), Ok(Received::Reliable(ReliableStream::Control, messages))
+                if messages == [b"before".to_vec()]
+        )));
+    }
+
+    #[test]
+    fn link_change_same_route_excludes_incomplete_frames_and_keeps_new_samples() {
+        let (mut host, mut client) = make_pair();
+        let start = Instant::now();
+        let mut frame = mk_frame(1, KEYFRAME);
+        frame.bytes.resize(3800, 0x88);
+        let packets = host.packetize_video(&frame).unwrap();
+        client.receive_at(&packets[0], start).unwrap();
+        client.record_rtt(Duration::from_millis(100));
+        client.path_changed_at(Route::Wan, start);
+        client.record_rtt(Duration::from_millis(20));
+        client.set_route_at(Route::Wan, start);
+        client.record_rtt(Duration::from_millis(80));
+        let report = client.poll_runtime(start + TELEMETRY_INTERVAL, 0, 0)
+            .unwrap().telemetry.unwrap();
+        assert_eq!(report.loss_pct, None);
+        assert_eq!(report.jitter_ms, Some(60.0));
+        assert_eq!(report.rtt_ms, Some(80.0));
+    }
+
+    #[test]
+    fn link_resume_recovers_when_every_shard_of_the_last_update_was_lost() {
+        let (mut host, mut client) = make_pair();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for pkt in host.packetize_video(&mk_frame(1, KEYFRAME)).unwrap() {
+            client.receive_at(&pkt, start).unwrap();
+        }
+        drop(host.packetize_video(&mk_frame(2, 0)).unwrap());
+        assert!(drain_rfis(&mut client, &mut host, at(2500)).is_empty());
+        let ping = host.poll_heartbeat(at(2500)).unwrap().unwrap();
+        client.ingest(&ping, at(2500)).unwrap();
+        assert!(drain_rfis(&mut client, &mut host, at(2500)).is_empty());
+        assert_eq!(client.next_client_deadline(at(2500)), at(2650));
+        assert!(drain_rfis(&mut client, &mut host, at(2649)).is_empty());
+        let refresh = RfiRequest { last_good_frame_id: None };
+        assert_eq!(drain_rfis(&mut client, &mut host, at(2650)), vec![refresh]);
+        // Drop the first request too. The bounded RFI retry must still run.
+        assert_eq!(drain_rfis(&mut client, &mut host, at(2900)), vec![refresh]);
+        for pkt in host.packetize_video(&mk_frame(3, KEYFRAME)).unwrap() {
+            client.receive_at(&pkt, at(2920)).unwrap();
+        }
+        assert_eq!(client.video.as_ref().unwrap().last_good, Some(3));
+        assert!(drain_rfis(&mut client, &mut host, at(6000)).is_empty());
+    }
+
+    #[test]
+    fn link_resume_leaves_static_desktops_with_traffic_and_fresh_frames_alone() {
+        let (mut host, mut client) = make_pair();
+        let start = Instant::now();
+        for pkt in host.packetize_video(&mk_frame(1, KEYFRAME)).unwrap() {
+            client.receive_at(&pkt, start).unwrap();
+        }
+        for n in 1..=24 {
+            let now = start + TELEMETRY_INTERVAL * n;
+            let ping = host.send_realtime(UdpChannel::UdpPing, &[7; 16]).unwrap();
+            client.ingest(&ping, now).unwrap();
+            assert!(drain_rfis(&mut client, &mut host, now).is_empty());
+        }
+        let resumed = start + Duration::from_secs(16);
+        let ping = host.send_realtime(UdpChannel::UdpPing, &[7; 16]).unwrap();
+        client.ingest(&ping, resumed).unwrap();
+        for pkt in host.packetize_video(&mk_frame(2, KEYFRAME)).unwrap() {
+            client.receive_at(&pkt, resumed + Duration::from_millis(90)).unwrap();
+        }
+        assert!(drain_rfis(&mut client, &mut host, resumed + TELEMETRY_INTERVAL).is_empty());
+    }
+
+    #[test]
+    fn rfi_retries_a_lost_request_after_the_last_incomplete_frame_then_stops() {
+        let (mut host, mut client) = make_pair();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        client.record_rtt(Duration::from_millis(20));
+        for pkt in host.packetize_video(&mk_frame(1, KEYFRAME)).unwrap() {
+            client.receive_at(&pkt, start).unwrap();
+        }
+        assert!(drain_rfis(&mut client, &mut host, start).is_empty());
+        assert!(client.next_client_deadline(start) > at(300));
+
+        // Only one shard arrives before the desktop goes quiet. Discard all
+        // repair requests, including the one sent when the frame expires.
+        let mut partial = mk_frame(2, 0);
+        partial.bytes.resize(3500, 0xA5);
+        let shards = host.packetize_video(&partial).unwrap();
+        client.receive_at(&shards[0], at(10)).unwrap();
+        let reference = RfiRequest { last_good_frame_id: Some(1) };
+        let key = RfiRequest { last_good_frame_id: None };
+        assert_eq!(drain_rfis(&mut client, &mut host, at(50)), vec![reference]);
+        assert_eq!(client.next_client_deadline(at(50)), at(130));
+        assert!(drain_rfis(&mut client, &mut host, at(129)).is_empty());
+        assert_eq!(drain_rfis(&mut client, &mut host, at(130)), vec![reference]);
+        assert_eq!(drain_rfis(&mut client, &mut host, at(210)), vec![key]);
+        assert_eq!(drain_rfis(&mut client, &mut host, at(460)), vec![key]);
+        assert_eq!(drain_rfis(&mut client, &mut host, at(960)), vec![key]);
+        for now in [at(1960), at(3960), at(10_000)] {
+            assert!(drain_rfis(&mut client, &mut host, now).is_empty());
+            assert!(client.next_client_deadline(now) > now);
+        }
+    }
+
+    #[test]
+    fn rfi_limits_full_refresh_during_continuing_loss_and_cancels_on_keyframe() {
+        let (mut host, mut client) = make_pair();
+        let start = Instant::now();
+        client.record_rtt(Duration::from_millis(10));
+        let mut requests = Vec::new();
+        for id in 1..=101 {
+            let now = start + Duration::from_millis(u64::from(id - 1) * 10);
+            for pkt in host.packetize_video(&mk_frame(id, 0)).unwrap() {
+                client.receive_at(&pkt, now).unwrap();
+            }
+            requests.extend(drain_rfis(&mut client, &mut host, now));
+        }
+        assert_eq!(requests.len(), 3);
+        let now = start + Duration::from_millis(1800);
+        for pkt in host.packetize_video(&mk_frame(102, 0)).unwrap() {
+            client.receive_at(&pkt, now).unwrap();
+        }
+        assert_eq!(drain_rfis(&mut client, &mut host, now).len(), 1);
+        for pkt in host.packetize_video(&mk_frame(103, KEYFRAME)).unwrap() {
+            client.receive_at(&pkt, now).unwrap();
+        }
+        assert!(drain_rfis(&mut client, &mut host, now + Duration::from_secs(2)).is_empty());
     }
 
     #[test]

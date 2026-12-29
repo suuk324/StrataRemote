@@ -49,8 +49,6 @@ pub(super) async fn connected<S: AsyncRead + AsyncWrite + Unpin>(
         matches!(ack, Some(Ok(Message::Binary(bytes))) if bytes == [0x20, 2, 0, 0]),
         "MQTT CONNACK failed"
     );
-    *handshaked = true;
-    events.send(HubEvent::Connected).await?;
     for (index, topic) in [
         topics.topic("card", "+"),
         topics.topic("rtc", &topics.device),
@@ -65,8 +63,8 @@ pub(super) async fn connected<S: AsyncRead + AsyncWrite + Unpin>(
             )))
             .await?;
     }
-    events.send(HubEvent::Cards { cards: Vec::new() }).await?;
     let mut online = HashMap::new();
+    let mut early_events = Vec::new();
     // Wait for both SUBACKs before draining outbound commands so immediate
     // Offer/Prepare bursts cannot race ahead of our `rtc/<device>` subscription.
     let mut subacked = [false, false];
@@ -79,9 +77,15 @@ pub(super) async fn connected<S: AsyncRead + AsyncWrite + Unpin>(
                     match pkt {
                         mqtt311::MqttPacket::SubAck { packet_id: 1 } => subacked[0] = true,
                         mqtt311::MqttPacket::SubAck { packet_id: 2 } => subacked[1] = true,
+                        mqtt311::MqttPacket::SubRejected { packet_id } => {
+                            anyhow::bail!("MQTT 订阅被拒绝或应答无效（订阅 {packet_id}）");
+                        }
                         mqtt311::MqttPacket::Publish { topic, payload } => {
                             if let Some(event) = decode(topics, &topic, &payload, &mut online) {
-                                events.send(event).await?;
+                                // Retained cards can arrive before the second SUBACK.
+                                // Do not expose them until both subscriptions work.
+                                ensure!(early_events.len() < 512, "MQTT 订阅期间积压消息过多");
+                                early_events.push(event);
                             }
                         }
                         _ => {}
@@ -89,17 +93,33 @@ pub(super) async fn connected<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             Ok(Some(Ok(Message::Ping(_)))) => socket.flush().await?,
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return Ok(false),
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => anyhow::bail!("MQTT 订阅完成前连接已关闭"),
             Ok(Some(Err(err))) => return Err(err.into()),
-            _ => break,
+            Ok(_) => continue,
+            Err(_) => break,
         }
+    }
+    ensure!(subacked == [true, true], "MQTT 订阅确认超时");
+    *handshaked = true;
+    events.send(HubEvent::Connected).await?;
+    events.send(HubEvent::Cards { cards: Vec::new() }).await?;
+    for event in early_events {
+        events.send(event).await?;
+    }
+    // Replay a card cached during connection or backoff exactly once, before
+    // pending offers. An interval's immediate first tick used to race the first
+    // live UpsertCard, producing a second publish just before RTC or Reconnect.
+    if let Some(ciphertext) = card.as_deref() {
+        publish_card(&mut socket, topics, ciphertext).await?;
     }
     while let Some(command) = pending_commands.pop_front() {
         if dispatch_command(&mut socket, topics, command, card).await? {
             return Ok(true);
         }
     }
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    let period = Duration::from_secs(15);
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut leases = tokio::time::interval(Duration::from_secs(1));
     let mut awaiting_pong = false;
     loop {
@@ -299,6 +319,92 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cached_card_precedes_pending_offer_and_is_not_repeated_at_startup() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (local, remote) = tokio::io::duplex(4096);
+        let client = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
+        let mut broker = WebSocketStream::from_raw_socket(remote, Role::Server, None).await;
+        let topics = Topics::new("room", "me");
+        let (tx, mut commands) = mpsc::channel(1);
+        let (events, _received) = mpsc::channel(8);
+        let mut card = Some("cached".to_owned());
+        let mut pending = VecDeque::from([HubCommand::RtcSignal {
+            target_device_id: "peer".into(),
+            session_id: "session".into(),
+            ciphertext: "offer".into(),
+        }]);
+        let mut handshaked = false;
+        let mock = async {
+            broker.next().await.unwrap().unwrap();
+            broker.send(Message::Binary(vec![0x20, 2, 0, 0])).await.unwrap();
+            for _ in 0..2 {
+                broker.next().await.unwrap().unwrap();
+            }
+            broker.send(Message::Binary(vec![0x90, 3, 0, 1, 0, 0x90, 3, 0, 2, 0])).await.unwrap();
+            for expected in [topics.topic("card", "me"), topics.topic("rtc", "peer")] {
+                let Message::Binary(raw) = broker.next().await.unwrap().unwrap() else {
+                    panic!("expected MQTT data");
+                };
+                let (topic, _) = mqtt311::extract_publish_payload(&raw).unwrap();
+                assert_eq!(topic, expected);
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(50), broker.next()).await.is_err());
+            tx.send(HubCommand::Reconnect).await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                connected(client, &topics, &mut commands, &mut pending, &events, &mut card, &mut handshaked),
+                mock
+            )
+        }).await.unwrap();
+        assert!(result.unwrap() && handshaked);
+    }
+
+    #[tokio::test]
+    async fn rejected_rtc_subscription_never_advertises_online_or_publishes_pending_offer() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (local, remote) = tokio::io::duplex(4096);
+        let client = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
+        let mut broker = WebSocketStream::from_raw_socket(remote, Role::Server, None).await;
+        let topics = Topics::new("room", "me");
+        let topic = topics.topic("card", "peer");
+        let mock = async move {
+            let _connect = broker.next().await.unwrap().unwrap();
+            broker.send(Message::Binary(vec![0x20, 2, 0, 0])).await.unwrap();
+            for _ in 0..2 {
+                let _subscribe = broker.next().await.unwrap().unwrap();
+            }
+            let mut frame = vec![0x90, 3, 0, 1, 0];
+            frame.extend(mqtt311::build_publish(
+                &topic,
+                br#"{"device_id":"peer","ciphertext":"opaque","updated_at":123,"online":true}"#,
+                true,
+            ));
+            frame.extend([0x90, 3, 0, 2, 0x80]);
+            broker.send(Message::Binary(frame)).await.unwrap();
+        };
+        let (_tx, mut commands) = mpsc::channel(1);
+        let (events, mut received) = mpsc::channel(8);
+        let mut pending = VecDeque::from([HubCommand::RtcSignal {
+            target_device_id: "peer".into(),
+            session_id: "session".into(),
+            ciphertext: "offer".into(),
+        }]);
+        let mut handshaked = false;
+        let mut card = None;
+        let (result, ()) = tokio::join!(
+            connected(client, &topics, &mut commands, &mut pending, &events, &mut card, &mut handshaked),
+            mock
+        );
+        assert!(result.unwrap_err().to_string().contains("订阅被拒绝"));
+        assert!(!handshaked);
+        assert!(received.try_recv().is_err());
+        assert_eq!(pending.len(), 1);
+    }
 
     #[test]
     fn mqtt_filters_topics_and_expires_retained_cards() {

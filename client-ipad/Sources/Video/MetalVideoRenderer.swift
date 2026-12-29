@@ -229,6 +229,16 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         displayLink = nil
     }
 
+    /// SwiftUI may retain the outgoing view during a transition. Pausing the
+    /// MTKView alone leaves the independent ProMotion display link running.
+    @MainActor
+    func stopDisplaying() {
+        displayLink?.invalidate()
+        displayLink = nil
+        onFirstPresentedFrame = nil
+        mtkView?.delegate = nil
+    }
+
     private func wakeDisplayLinkIfPaused() {
         guard linkPaused else { return }
         linkPaused = false
@@ -674,8 +684,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
                 if shouldReport { presentationHandler(generation, presented.presentedTime) }
             }
             #else
-            cmdBuf.addCompletedHandler { [weak self] _ in
-                guard let self = self else { return }
+            cmdBuf.addCompletedHandler { [weak self] buffer in
+                guard let self, buffer.status == .completed else { return }
                 let now = CACurrentMediaTime()
                 self.lock.lock()
                 let shouldReport = self.presentationRevision == revision && !self.resetPresentationOnEnqueue && self.videoGeneration == generation && self.generationReportedAsPresented != generation

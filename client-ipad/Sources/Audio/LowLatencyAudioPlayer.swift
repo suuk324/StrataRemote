@@ -26,6 +26,7 @@ private final class StereoPcmRingBuffer {
     private var maxFrames = 3_360     // 70ms LAN default
     private var muted = false
     private var isPrimed = false
+    private var continuity = PlaybackContinuity()
     private var needsFadeIn = true
     private var fadeInPos = 0
     private var underrunFadePos = 144
@@ -71,6 +72,7 @@ private final class StereoPcmRingBuffer {
     }
 
     private func flushLocked() {
+        continuity = PlaybackContinuity()
         readIndex = 0
         writeIndex = 0
         count = 0
@@ -88,6 +90,9 @@ private final class StereoPcmRingBuffer {
         defer { os_unfair_lock_unlock(lock) }
 
         guard !muted else { return }
+        let now = CACurrentMediaTime()
+        if continuity.expired(at: now, maxFrames: maxFrames) { flushLocked() }
+        continuity.pushed(at: now, ready: isPrimed || count + frameCount >= preRollFrames)
 
         if frameCount >= capacity {
             let start = frameCount - capacity
@@ -153,7 +158,7 @@ private final class StereoPcmRingBuffer {
         os_unfair_lock_lock(lock)
         defer { os_unfair_lock_unlock(lock) }
 
-        if muted {
+        if muted || continuity.expired(at: CACurrentMediaTime(), maxFrames: maxFrames) {
             outLeft.initialize(repeating: 0, count: frameCount)
             outRight.initialize(repeating: 0, count: frameCount)
             flushLocked()
@@ -235,6 +240,7 @@ private final class StereoPcmRingBuffer {
 
         if toCopy < frameCount {
             isPrimed = false
+            continuity = PlaybackContinuity()
             needsFadeIn = true
             fadeInPos = 0
             underrunFadePos = 0
@@ -278,7 +284,6 @@ final class LowLatencyAudioPlayer {
     private var shouldBePlaying = false
     private var playbackMuted = false
     private var interrupted = false
-    private var lastAllowMic = false
     private let queue = DispatchQueue(label: "com.lumadesk.audio", qos: .userInteractive)
     private var ignoreRouteConfigChangeUntil: CFTimeInterval = 0
 
@@ -304,7 +309,19 @@ final class LowLatencyAudioPlayer {
     private var plcLeftScratch = [Float](repeating: 0, count: 480)
     private var plcRightScratch = [Float](repeating: 0, count: 480)
 
-    private var micUplinkEnabled = false
+    // Owned by the audio queue. Each request binds its own callbacks, so
+    // late notifications never inherit the next microphone request.
+    private struct MicrophoneDelivery {
+        let queue: DispatchQueue
+        let onEvent: (MicrophoneCaptureEvent) -> Void
+        let onChunk: (Data, UInt16, Float) -> Void
+
+        func report(_ event: MicrophoneCaptureEvent) {
+            queue.async { self.onEvent(event) }
+        }
+    }
+    private var microphone: MicrophoneDelivery?
+    private var micPackets: MicrophonePacketQueue?
     private weak var tappedInput: AVAudioInputNode?
     private var tappedHwFormat: AVAudioFormat?
     private let micLock = NSLock()
@@ -316,8 +333,7 @@ final class LowLatencyAudioPlayer {
     private var micLeftAccum: [Float] = []
     private var micRightAccum: [Float] = []
     private var opusDownlinkSeq: UInt32 = 1
-    var onMicAudioChunk: ((Data, UInt16, Float) -> Void)?
-    var onMicCaptureEvent: ((MicrophoneCaptureEvent) -> Void)?
+    private var playbackResetAt: CFTimeInterval = 0
 
     deinit {
         NotificationCenter.default.removeObserver(self)
@@ -361,7 +377,7 @@ final class LowLatencyAudioPlayer {
                 guard let self = self else { return }
                 self.interrupted = true
                 self.removeMicTapOnQueue()
-                self.onMicCaptureEvent?(.interrupted)
+                self.microphone?.report(.interrupted)
                 self.resetPlaybackQueue()
                 self.engine.stop()
                 self.isStarted = false
@@ -384,10 +400,10 @@ final class LowLatencyAudioPlayer {
                   || reason == .routeConfigurationChange || reason == .override else { return }
         queue.async { [weak self] in
             guard let self else { return }
-            if reason == .routeConfigurationChange && CACurrentMediaTime() < self.ignoreRouteConfigChangeUntil {
+            if reason == .routeConfigurationChange && self.engine.isRunning &&
+                CACurrentMediaTime() < self.ignoreRouteConfigChangeUntil {
                 return
             }
-            if self.micUplinkEnabled { self.onMicCaptureEvent?(.interrupted) }
             self.restartOnQueue()
         }
     }
@@ -397,23 +413,11 @@ final class LowLatencyAudioPlayer {
         queue.async { [weak self] in
             guard let self, self.shouldBePlaying, !self.interrupted else { return }
             if let sender, sender !== self.engine { return }
-            if self.micUplinkEnabled && self.lastAllowMic {
-                let hwFormat = self.engine.inputNode.outputFormat(forBus: 0)
-                if self.tappedInput == nil || self.tappedHwFormat != hwFormat {
-                    self.removeMicTapOnQueue()
-                    if !self.engine.isRunning {
-                        try? self.engine.start()
-                    }
-                    if self.engine.isRunning {
-                        self.installMicTapOnQueue()
-                    } else {
-                        self.restartOnQueue()
-                    }
-                    return
-                }
-            }
-            if !self.engine.isRunning {
-                try? self.engine.start()
+            // Don't query engine.inputNode when a missing input forced us
+            // into playback-only mode. A new route can retry the microphone.
+            if !self.engine.isRunning || (self.tappedInput != nil &&
+                self.tappedHwFormat != self.tappedInput?.outputFormat(forBus: 0)) {
+                self.restartOnQueue()
             }
         }
     }
@@ -421,6 +425,7 @@ final class LowLatencyAudioPlayer {
     @objc private func handleMediaServicesReset() {
         queue.async { [weak self] in
             guard let self = self else { return }
+            self.microphone?.report(.interrupted)
             self.removeMicTapOnQueue()
             self.resetPlaybackQueue()
             self.engine.stop()
@@ -470,12 +475,12 @@ final class LowLatencyAudioPlayer {
 
     private func restartOnQueue() {
         guard shouldBePlaying, !interrupted else { return }
+        if tappedInput != nil { microphone?.report(.interrupted) }
         removeMicTapOnQueue()
-        if lastAllowMic && micUplinkEnabled { onMicCaptureEvent?(.starting) }
         resetPlaybackQueue()
         engine.stop()
         isStarted = false
-        startInternalOnQueue(allowMicPassthrough: lastAllowMic)
+        startInternalOnQueue(allowMicPassthrough: microphone != nil)
     }
 
     func ensureRunningIfNeeded() {
@@ -547,28 +552,29 @@ final class LowLatencyAudioPlayer {
         }
     }
 
-    func setMicUplinkEnabled(
-        _ enabled: Bool,
-        onEvent: ((MicrophoneCaptureEvent) -> Void)? = nil,
-        onChunk: ((Data, UInt16, Float) -> Void)? = nil
+    func startMicrophone(
+        deliveryQueue: DispatchQueue,
+        onEvent: @escaping (MicrophoneCaptureEvent) -> Void,
+        onChunk: @escaping (Data, UInt16, Float) -> Void
     ) {
         queue.async { [weak self] in
-            guard let self = self else { return }
-            self.micUplinkEnabled = enabled
+            guard let self else { return }
             self.removeMicTapOnQueue()
-            if let onChunk {
-                self.micLock.lock()
-                self.onMicAudioChunk = onChunk
-                self.micLock.unlock()
+            self.microphone = MicrophoneDelivery(queue: deliveryQueue, onEvent: onEvent, onChunk: onChunk)
+            self.shouldBePlaying = true
+            if self.interrupted {
+                self.microphone?.report(.interrupted)
+                return
             }
-            if let onEvent {
-                self.onMicCaptureEvent = onEvent
-            }
-            self.lastAllowMic = enabled
-            if enabled { self.shouldBePlaying = true }
-            if enabled && self.interrupted {
-                self.onMicCaptureEvent?(.interrupted)
-            }
+            self.restartOnQueue()
+        }
+    }
+
+    func stopMicrophone() {
+        queue.async { [weak self] in
+            guard let self, self.microphone != nil else { return }
+            self.microphone = nil
+            self.removeMicTapOnQueue()
             self.restartOnQueue()
         }
     }
@@ -620,7 +626,7 @@ final class LowLatencyAudioPlayer {
             if allowMicPassthrough {
                 guard session.isInputAvailable, !session.currentRoute.inputs.isEmpty else {
                     startInternalOnQueue(allowMicPassthrough: false)
-                    onMicCaptureEvent?(.interrupted)
+                    microphone?.report(.interrupted)
                     return
                 }
                 if !voiceProcessingEnabled {
@@ -633,14 +639,14 @@ final class LowLatencyAudioPlayer {
             }
             try self.engine.start()
             self.isStarted = true
-            if allowMicPassthrough && self.micUplinkEnabled {
+            if allowMicPassthrough && self.microphone != nil {
                 self.installMicTapOnQueue()
             }
         } catch {
             self.isStarted = false
             if allowMicPassthrough {
                 startInternalOnQueue(allowMicPassthrough: false)
-                onMicCaptureEvent?(.failed("无法启动本机麦克风：\(error.localizedDescription)"))
+                microphone?.report(.failed("无法启动本机麦克风：\(error.localizedDescription)"))
             }
         }
     }
@@ -668,19 +674,19 @@ final class LowLatencyAudioPlayer {
     }
 
     private func installMicTapOnQueue() {
-        guard tappedInput == nil else { return }
+        guard tappedInput == nil, let microphone else { return }
         let input = engine.inputNode
         let hwFormat = input.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
-            onMicCaptureEvent?(.failed("本机麦克风没有有效的输入格式"))
+            microphone.report(.failed("本机麦克风没有有效的输入格式"))
             return
         }
         guard let converter = AVAudioConverter(from: hwFormat, to: pcmFormat) else {
-            onMicCaptureEvent?(.failed("本机麦克风无法转换当前输入格式"))
+            microphone.report(.failed("本机麦克风无法转换当前输入格式"))
             return
         }
         guard let (opusEnc, opusFmt, framesPerPacket) = setupOpusEncoder(from: pcmFormat) else {
-            onMicCaptureEvent?(.failed("当前设备不支持 48kHz 立体声 Opus 编码"))
+            microphone.report(.failed("当前设备不支持 48kHz 立体声 Opus 编码"))
             return
         }
         micLock.lock()
@@ -695,6 +701,9 @@ final class LowLatencyAudioPlayer {
         micLock.unlock()
         tappedInput = input
         tappedHwFormat = hwFormat
+        let packets = MicrophonePacketQueue(deliveryQueue: microphone.queue, onChunk: microphone.onChunk)
+        micPackets = packets
+        microphone.report(.starting)
         input.installTap(onBus: 0, bufferSize: 960, format: nil) { [weak self] buf, _ in
             guard let self = self, buf.format == hwFormat else { return }
             self.micLock.lock()
@@ -724,8 +733,11 @@ final class LowLatencyAudioPlayer {
             self.micRightAccum.append(contentsOf: UnsafeBufferPointer(start: ch1, count: count))
 
             let chunkFrames = self.micOpusFramesPerPacket
-            if self.micLeftAccum.count > 48_000 {
-                let drop = self.micLeftAccum.count - chunkFrames * 4
+            // Bound pending PCM too. Retain packet alignment and the partial
+            // packet at the tail if the converter could not keep up.
+            if self.micLeftAccum.count > 2_880 {
+                let excess = self.micLeftAccum.count - 2_880
+                let drop = ((excess + chunkFrames - 1) / chunkFrames) * chunkFrames
                 self.micLeftAccum.removeFirst(drop)
                 self.micRightAccum.removeFirst(drop)
             }
@@ -763,17 +775,20 @@ final class LowLatencyAudioPlayer {
                     outStatus.pointee = .haveData
                     return pcmChunk
                 }
+                // A converter can consume the input while priming without
+                // returning an Opus packet. Don't submit this chunk twice.
+                if opusSupplied {
+                    self.micLeftAccum.removeFirst(chunkFrames)
+                    self.micRightAccum.removeFirst(chunkFrames)
+                }
                 guard opusStatus != .error, outCompressed.packetCount > 0 else { break }
                 let byteLen = Int(outCompressed.packetDescriptions?[0].mDataByteSize ?? outCompressed.byteLength)
                 guard byteLen > 0, byteLen <= 1024 else { break }
 
-                // Only consume buffered mic samples once AVAudioConverter succeeds
-                self.micLeftAccum.removeFirst(chunkFrames)
-                self.micRightAccum.removeFirst(chunkFrames)
-
                 let rms = Float(min(1.0, sqrt(sumSq / Double(chunkFrames)) * 3.2))
                 let opusData = Data(bytes: outCompressed.data, count: byteLen)
-                self.onMicAudioChunk?(opusData, UInt16(chunkFrames), rms)
+                packets.enqueue(opusData, frames: UInt16(chunkFrames), rms: rms)
+                if !opusSupplied { break }
             }
         }
     }
@@ -787,24 +802,31 @@ final class LowLatencyAudioPlayer {
         micLeftAccum.removeAll(keepingCapacity: true)
         micRightAccum.removeAll(keepingCapacity: true)
         micLock.unlock()
+        micPackets?.cancel()
+        micPackets = nil
         tappedInput?.removeTap(onBus: 0)
         tappedInput = nil
         tappedHwFormat = nil
     }
 
     func stop() {
-        queue.async { [weak self] in
-            guard let self = self else { return }
+        // Keep the player alive until the engine and its audio session have stopped.
+        queue.async { [self] in
+            let wasPlaying = self.shouldBePlaying
             self.shouldBePlaying = false
-            self.micUplinkEnabled = false
+            self.microphone = nil
             self.removeMicTapOnQueue()
             self.resetPlaybackQueue()
             self.engine.stop()
             self.isStarted = false
+            if wasPlaying {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
         }
     }
 
     private func resetPlaybackQueue() {
+        playbackResetAt = CACurrentMediaTime()
         ringBuffer.reset()
         lastDecodedTailL = 0
         lastDecodedTailR = 0
@@ -821,8 +843,9 @@ final class LowLatencyAudioPlayer {
             enqueueOpusPlc()
             return
         }
+        let receivedAt = CACurrentMediaTime()
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.acceptsPlaybackPacket(receivedAt: receivedAt) else { return }
             let seq = self.opusDownlinkSeq
             self.opusDownlinkSeq &+= 1
             let packet = AudioPacket(
@@ -861,8 +884,9 @@ final class LowLatencyAudioPlayer {
     }
 
     func enqueueOpusPlc() {
+        let receivedAt = CACurrentMediaTime()
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.acceptsPlaybackPacket(receivedAt: receivedAt) else { return }
             guard self.isStarted, !self.playbackMuted else { return }
             guard self.consecutivePlcCount < self.maxConsecutivePlc else { return }
             self.consecutivePlcCount += 1
@@ -871,9 +895,17 @@ final class LowLatencyAudioPlayer {
     }
 
     func enqueue(packet: AudioPacket) {
+        let receivedAt = CACurrentMediaTime()
         queue.async { [weak self] in
-            self?.enqueueOnQueue(packet: packet)
+            guard let self, self.acceptsPlaybackPacket(receivedAt: receivedAt) else { return }
+            self.enqueueOnQueue(packet: packet)
         }
+    }
+
+    private func acceptsPlaybackPacket(receivedAt: CFTimeInterval) -> Bool {
+        PlaybackContinuity.acceptsPacket(
+            receivedAt: receivedAt, now: CACurrentMediaTime(), resetAt: playbackResetAt
+        )
     }
 
     private func enqueueOnQueue(packet: AudioPacket) {

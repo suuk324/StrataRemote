@@ -3,7 +3,6 @@ use crate::directory::{
 };
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
-use flate2::read::{DeflateDecoder, ZlibDecoder};
 use lumadesk_proto::crypto::HostIdentity;
 use lumadesk_proto::media::{decode_input_batch, InputEvent, UdpChannel, VideoCodecId};
 use lumadesk_proto::signaling::{
@@ -11,7 +10,6 @@ use lumadesk_proto::signaling::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -19,6 +17,7 @@ use std::time::Duration;
 use strata_core::group::{EnvelopeContext, GroupSecret};
 use strata_core::hub::{GroupHubClient, HubCommand, HubEvent, Role as HubRole};
 use strata_core::v5::assist::{connect_assist, AssistConnectConfig, AssistSignaling};
+use strata_core::v5::audio::AudioReorderBuffer;
 use strata_core::v5::diag::{diagnose_network, TurnStatus, V5DiagReport};
 use strata_core::v5::lan::{connect_offline, resolve_manual, ControllerAuth, OfflinePeer};
 use strata_core::v5::nat::{
@@ -35,7 +34,7 @@ use strata_core::v5::session::{
     FULL_RANGE, HDR10, YUV444,
 };
 use strata_core::v5::signal::{
-    Candidates, Mapping, NatProfile, PendingOffer, PunchUpdate, StreamMode, StreamProfile,
+    Candidates, GroupAnswerInbox, Mapping, NatProfile, PendingOffer, PunchUpdate, StreamMode, StreamProfile,
     V5Signal,
 };
 use strata_core::v5::udp::DualUdp;
@@ -126,105 +125,6 @@ impl CallbackSink {
         }
         if let Some(cb) = self.callbacks.audio {
             cb(self.ctx as *mut std::ffi::c_void, data.as_ptr(), data.len());
-        }
-    }
-}
-
-pub(crate) struct AudioReorderBuffer {
-    next_seq: Option<u64>,
-    pending: std::collections::BTreeMap<u64, (std::time::Instant, Vec<u8>)>,
-}
-
-impl AudioReorderBuffer {
-    const MAX_REORDER_WAIT: Duration = Duration::from_millis(16);
-    const MAX_GAP_SLOTS: u64 = 4;
-
-    pub(crate) fn new() -> Self {
-        Self {
-            next_seq: None,
-            pending: std::collections::BTreeMap::new(),
-        }
-    }
-
-    pub(crate) fn reset(&mut self) {
-        self.next_seq = None;
-        self.pending.clear();
-    }
-
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    pub(crate) fn push(
-        &mut self,
-        seq: u64,
-        opus: Vec<u8>,
-        now: std::time::Instant,
-        sink: &CallbackSink,
-    ) {
-        if opus.is_empty() {
-            return;
-        }
-        match self.next_seq {
-            None => {
-                sink.emit_audio(&opus);
-                self.next_seq = Some(seq.saturating_add(1));
-            }
-            Some(expected) if seq < expected => {
-                // Late duplicate or already-concealed slot; drop cleanly.
-            }
-            Some(expected) if seq == expected => {
-                sink.emit_audio(&opus);
-                self.next_seq = Some(expected.saturating_add(1));
-                self.drain_ready(now, sink);
-            }
-            Some(expected) => {
-                if seq.saturating_sub(expected) > 64 {
-                    self.flush_timeout(now, sink);
-                    if let Some(cur) = self.next_seq {
-                        if seq >= cur.saturating_add(64) {
-                            self.pending.clear();
-                            sink.emit_audio(&opus);
-                            self.next_seq = Some(seq.saturating_add(1));
-                            return;
-                        }
-                    }
-                }
-                self.pending.entry(seq).or_insert((now, opus));
-                self.drain_ready(now, sink);
-            }
-        }
-    }
-
-    pub(crate) fn flush_timeout(&mut self, now: std::time::Instant, sink: &CallbackSink) {
-        self.drain_ready(now, sink);
-    }
-
-    fn drain_ready(&mut self, now: std::time::Instant, sink: &CallbackSink) {
-        loop {
-            let Some(expected) = self.next_seq else {
-                break;
-            };
-            if let Some((_, opus)) = self.pending.remove(&expected) {
-                sink.emit_audio(&opus);
-                self.next_seq = Some(expected.saturating_add(1));
-                continue;
-            }
-            let Some((&first_seq, &(first_at, _))) = self.pending.iter().next() else {
-                break;
-            };
-            if first_seq <= expected {
-                self.pending.remove(&first_seq);
-                continue;
-            }
-            if now.saturating_duration_since(first_at) < Self::MAX_REORDER_WAIT {
-                break;
-            }
-            let plc_slots = (first_seq - expected).min(Self::MAX_GAP_SLOTS);
-            for _ in 0..plc_slots {
-                sink.emit_audio(&[]);
-            }
-            self.next_seq = Some(first_seq);
         }
     }
 }
@@ -484,6 +384,7 @@ impl ActiveTransport {
             "turn_udp" => "TURN UDP 中继",
             "turn_tcp" => "TURN TCP 中继",
             "turn_tls" => "TURN TLS 中继",
+            "relay" => "TURN 中继",
             _ => "P2P 直连",
         }
     }
@@ -604,31 +505,13 @@ pub fn encode_cursor_pos_event(
 }
 
 pub fn decompress_cursor_rgba(shape: &CursorShape) -> Option<Vec<u8>> {
-    let expected = usize::from(shape.width) * usize::from(shape.height) * 4;
-    if shape.id == 0
-        || shape.width == 0
-        || shape.height == 0
-        || expected == 0
-        || expected > MAX_CURSOR_RGBA_BYTES
-        || shape.rgba_deflate.is_empty()
-    {
-        return None;
-    }
-    let limit = expected as u64 + 1;
-    let try_raw = {
-        let mut d = DeflateDecoder::new(&shape.rgba_deflate[..]).take(limit);
-        let mut out = Vec::with_capacity(expected);
-        d.read_to_end(&mut out).ok().filter(|_| out.len() == expected).map(|_| out)
-    };
-    if try_raw.is_some() {
-        return try_raw;
-    }
-    let mut z = ZlibDecoder::new(&shape.rgba_deflate[..]).take(limit);
-    let mut out = Vec::with_capacity(expected);
-    z.read_to_end(&mut out)
-        .ok()
-        .filter(|_| out.len() == expected)
-        .map(|_| out)
+    lumadesk_proto::media::decode_cursor_rgba(
+        shape.id,
+        shape.width,
+        shape.height,
+        &shape.rgba_deflate,
+        MAX_CURSOR_RGBA_BYTES,
+    ).ok()
 }
 
 pub fn encode_cursor_shape_event(shape: &CursorShape, rgba: &[u8]) -> Vec<u8> {
@@ -766,10 +649,62 @@ impl Drop for AbortGuard {
     }
 }
 
-pub async fn run_v5_session(
+/// Stop and network changes have separate permits so neither can be lost
+/// when the input queue fills. Multiple pending network changes coalesce.
+pub(crate) struct SessionInbox {
+    commands: mpsc::Receiver<SessionCommand>,
+    stop: Arc<tokio::sync::Notify>,
+    network_changed: Arc<tokio::sync::Notify>,
+}
+
+impl SessionInbox {
+    pub(crate) fn new(commands: mpsc::Receiver<SessionCommand>, stop: Arc<tokio::sync::Notify>) -> Self {
+        Self { commands, stop, network_changed: Default::default() }
+    }
+
+    pub(crate) fn network_notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.network_changed.clone()
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<SessionCommand> {
+        self.recv_inner(true).await
+    }
+
+    // A network notification can overtake messages already accepted by the
+    // bounded inbox. Keep reliable data on the original session only. Never
+    // replay stale input or microphone samples after a handover.
+    pub(crate) fn preserve_before_roam(
+        &mut self,
+        mut queue: impl FnMut(ReliableStream, &[u8]),
+    ) -> Option<CancelReason> {
+        for _ in 0..self.commands.len() {
+            match self.commands.try_recv() {
+                Ok(SessionCommand::ControlJson { stream, bytes }) => queue(stream, &bytes),
+                Ok(SessionCommand::Disconnect) => return Some(CancelReason::Disconnected),
+                Ok(SessionCommand::NetworkChanged) => self.network_changed.notify_one(),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        self.commands.is_closed().then_some(CancelReason::ChannelClosed)
+    }
+
+    async fn recv_inner(&mut self, listen_for_changes: bool) -> Option<SessionCommand> {
+        tokio::select! {
+            biased;
+            _ = self.stop.notified() => Some(SessionCommand::Disconnect),
+            _ = self.network_changed.notified(), if listen_for_changes => {
+                (!self.commands.is_closed()).then_some(SessionCommand::NetworkChanged)
+            }
+            cmd = self.commands.recv() => cmd,
+        }
+    }
+}
+
+pub(crate) async fn run_v5_session(
     opts: ConnectOptions,
     group_ctx: GroupContextSnapshot,
-    mut cmd_rx: mpsc::Receiver<SessionCommand>,
+    mut cmd_rx: SessionInbox,
     sink: CallbackSink,
 ) {
     let outcome = run_v5_session_inner(&opts, &group_ctx, &mut cmd_rx, &sink).await;
@@ -887,18 +822,21 @@ pub(crate) enum RecoveryOutcome<T> {
     Cancelled(CancelReason),
 }
 
-pub(crate) async fn wait_for_cancel(cmd_rx: &mut mpsc::Receiver<SessionCommand>) -> CancelReason {
+pub(crate) async fn wait_for_cancel(cmd_rx: &mut SessionInbox) -> CancelReason {
     loop {
-        match cmd_rx.recv().await {
+        // Drain stale commands, but leave a later network change pending
+        // until the active connection attempt has completed.
+        match cmd_rx.recv_inner(false).await {
             Some(SessionCommand::Disconnect) => return CancelReason::Disconnected,
             None => return CancelReason::ChannelClosed,
+            Some(SessionCommand::NetworkChanged) => cmd_rx.network_changed.notify_one(),
             Some(_) => {}
         }
     }
 }
 
 pub(crate) async fn recover_with_backoff<T, F, Fut>(
-    cmd_rx: &mut mpsc::Receiver<SessionCommand>,
+    cmd_rx: &mut SessionInbox,
     mut attempt_fn: F,
 ) -> Result<RecoveryOutcome<T>>
 where
@@ -938,7 +876,7 @@ where
 async fn run_v5_session_inner(
     opts: &ConnectOptions,
     group_ctx: &GroupContextSnapshot,
-    cmd_rx: &mut mpsc::Receiver<SessionCommand>,
+    cmd_rx: &mut SessionInbox,
     sink: &CallbackSink,
 ) -> Result<String> {
     let profile = build_stream_profile(opts);
@@ -950,7 +888,7 @@ async fn run_v5_session_inner(
     let mut last_codec_flags = 0u32;
     let mut upgrade_gate: PendingUpgradeGate<DirectPath> = PendingUpgradeGate::default();
     let mut last_peer_rx = std::time::Instant::now();
-    let mut audio_reorder = AudioReorderBuffer::new();
+    let mut audio_reorder = AudioReorderBuffer::default();
 
     sink.emit_json(
         EVENT_STATE,
@@ -973,7 +911,7 @@ async fn run_v5_session_inner(
 
     loop {
         let now_std = std::time::Instant::now();
-        audio_reorder.flush_timeout(now_std, sink);
+        audio_reorder.flush_timeout(now_std, |data| sink.emit_audio(data));
         if let Some(direct) = upgrade_gate.poll_deadline(now_std) {
             switch_to_direct(&mut est, direct, &mut upgrade_gate.upgrading, sink);
             audio_reorder.reset();
@@ -993,12 +931,12 @@ async fn run_v5_session_inner(
             );
         }
 
-        let mut next_wake = est.session.next_runtime_deadline().min(observed_rx + PEER_SILENCE_TIMEOUT);
+        let mut next_wake = est.session.next_client_deadline(now_std).min(observed_rx + PEER_SILENCE_TIMEOUT);
         if let Some(drain_due) = upgrade_gate.drain_deadline {
             next_wake = next_wake.min(drain_due);
         }
-        if audio_reorder.has_pending() {
-            next_wake = next_wake.min(now_std + Duration::from_millis(5));
+        if let Some(due) = audio_reorder.deadline() {
+            next_wake = next_wake.min(due);
         }
         let deadline = tokio::time::Instant::from_std(next_wake);
 
@@ -1048,10 +986,17 @@ async fn run_v5_session_inner(
                         est.session.queue_reliable(stream, &bytes);
                     }
                     SessionCommand::NetworkChanged => {
+                        if let Some(cancel) = cmd_rx.preserve_before_roam(|stream, bytes| {
+                            est.session.queue_reliable(stream, bytes);
+                        }) {
+                            send_disconnect_ctrl(&mut est).await;
+                            return Ok(cancel.message().into());
+                        }
                         emit_state(&est.transport, "reconnecting", Some("网络变更，正在校验通道"), sink);
                         let roamed = tokio::select! {
                             biased;
                             cancel = wait_for_cancel(cmd_rx) => {
+                                send_disconnect_ctrl(&mut est).await;
                                 return Ok(cancel.message().into());
                             }
                             res = try_network_roam(&mut est, opts, group_ctx) => {
@@ -1084,6 +1029,7 @@ async fn run_v5_session_inner(
                             {
                                 RecoveryOutcome::Connected(replacement) => replacement,
                                 RecoveryOutcome::Cancelled(reason) => {
+                                    send_disconnect_ctrl(&mut est).await;
                                     return Ok(reason.message().into());
                                 }
                             };
@@ -1100,9 +1046,9 @@ async fn run_v5_session_inner(
             }
             ev = est.transport.recv_session(&mut est.session) => {
                 match ev {
-                    Ok(TransportEvent::RoundTrip(rtt)) => {
+                    Ok(TransportEvent::RoundTrip(_)) => {
+                        // Both transports already record a matching heartbeat once.
                         last_peer_rx = std::time::Instant::now().max(est.session.last_rx_at());
-                        est.session.record_rtt(rtt);
                     }
                     Ok(TransportEvent::Session(received)) => {
                         last_peer_rx = std::time::Instant::now().max(est.session.last_rx_at());
@@ -1123,7 +1069,7 @@ async fn run_v5_session_inner(
                             Received::Audio(frames) => {
                                 let rx_now = std::time::Instant::now();
                                 for f in frames {
-                                    audio_reorder.push(f.sequence, f.opus, rx_now, sink);
+                                    audio_reorder.push(f.sequence, f.opus, rx_now, |data| sink.emit_audio(data));
                                 }
                             }
                             Received::Cursor(pos) => {
@@ -1226,26 +1172,18 @@ async fn run_v5_session_inner(
                     Err(e) => return Err(e),
                 }
             }
-            changed = async {
-                if let Some(rx) = est.upgrade_rx.as_mut() {
-                    rx.changed().await
-                } else {
-                    std::future::pending().await
-                }
-            }, if !upgrade_gate.switched && est.upgrade_rx.is_some() => {
-                if changed.is_ok() {
-                    let path = est.upgrade_rx.as_ref().and_then(|rx| rx.borrow().clone());
-                    if let Some(direct) = path {
-                        if let Some(ready) = upgrade_gate.on_path_ready(
-                            direct,
-                            std::time::Instant::now(),
-                            Duration::from_millis(800),
-                        ) {
-                            switch_to_direct(&mut est, ready, &mut upgrade_gate.upgrading, sink);
-                            audio_reorder.reset();
-                        } else if upgrade_gate.upgrading {
-                            emit_state(&est.transport, "upgrading_direct", None, sink);
-                        }
+            path = strata_core::v5::relay::next_upgrade(&mut est.upgrade_rx),
+                if !upgrade_gate.switched && est.upgrade_rx.is_some() => {
+                if let Some(direct) = path {
+                    if let Some(ready) = upgrade_gate.on_path_ready(
+                        direct,
+                        std::time::Instant::now(),
+                        Duration::from_millis(800),
+                    ) {
+                        switch_to_direct(&mut est, ready, &mut upgrade_gate.upgrading, sink);
+                        audio_reorder.reset();
+                    } else if upgrade_gate.upgrading {
+                        emit_state(&est.transport, "upgrading_direct", None, sink);
                     }
                 }
             }
@@ -1307,7 +1245,8 @@ pub(crate) async fn try_network_roam(
     let udp = Arc::new(DualUdp::bind(0)?);
     let challenge = lumadesk_proto::crypto::random_bytes::<16>();
     let ping1 = est.session.send_realtime(UdpChannel::UdpPing, &challenge)?;
-    let ping2 = est.session.send_realtime(UdpChannel::UdpPing, &challenge)?;
+    let retry_challenge = lumadesk_proto::crypto::random_bytes::<16>();
+    let ping2 = est.session.send_realtime(UdpChannel::UdpPing, &retry_challenge)?;
     let sent_at = std::time::Instant::now();
     let result = tokio::time::timeout(Duration::from_millis(600), async {
         let mut probes = tokio::task::JoinSet::new();
@@ -1320,12 +1259,12 @@ pub(crate) async fn try_network_roam(
         }
         let second_wave = tokio::time::sleep(Duration::from_millis(180));
         tokio::pin!(second_wave);
-        let mut second_sent = false;
+        let mut retry_at = None;
         let mut buf = [0; 1500];
         loop {
             tokio::select! {
-                _ = &mut second_wave, if !second_sent => {
-                    second_sent = true;
+                _ = &mut second_wave, if retry_at.is_none() => {
+                    retry_at = Some(std::time::Instant::now());
                     for &peer in &peers {
                         let udp = udp.clone();
                         let ping = ping2.clone();
@@ -1339,12 +1278,20 @@ pub(crate) async fn try_network_roam(
                     if peers.contains(&peer)
                         && lumadesk_proto::media::UdpEnvelopeHeader::from_bytes(&buf[..count])
                             .is_ok_and(|header| header.channel == UdpChannel::UdpPong)
-                        && matches!(
-                            est.session.receive(&buf[..count]),
-                            Ok(Received::Realtime(UdpChannel::UdpPong, echo)) if echo == challenge
-                        )
                     {
-                        return Ok::<_, std::io::Error>(peer);
+                        let Ok(Received::Realtime(UdpChannel::UdpPong, echo)) =
+                            est.session.receive(&buf[..count]) else { continue };
+                        // A delayed first reply can still win after the retry starts.
+                        let start = if echo == challenge {
+                            Some(sent_at)
+                        } else if echo == retry_challenge {
+                            retry_at
+                        } else {
+                            None
+                        };
+                        if let Some(start) = start {
+                            return Ok::<_, std::io::Error>((peer, start.elapsed()));
+                        }
                     }
                 }
             }
@@ -1354,7 +1301,7 @@ pub(crate) async fn try_network_roam(
     let Ok(result) = result else {
         return Ok(false);
     };
-    let peer = result?;
+    let (peer, rtt) = result?;
     let kind = if is_lan_socket_addr(peer) {
         DirectKind::Lan
     } else if peer.is_ipv6() {
@@ -1363,8 +1310,8 @@ pub(crate) async fn try_network_roam(
         DirectKind::Reflexive
     };
     let route = MigratingRoute::direct(DirectPath::rebound(udp, peer, kind));
-    est.session.set_route(route.current_route());
-    est.session.record_rtt(sent_at.elapsed());
+    est.session.path_changed_at(route.current_route(), std::time::Instant::now());
+    est.session.record_rtt(rtt);
     est.transport = ActiveTransport::Migrating {
         route,
         route_detail: classify_direct_path_kind(kind, peer),
@@ -1375,14 +1322,11 @@ pub(crate) async fn try_network_roam(
 }
 
 async fn send_disconnect_ctrl(est: &mut EstablishedSession) {
-    if let Ok(bytes) = serde_json::to_vec(&json!({"type": "disconnect"})) {
-        est.session.queue_reliable(ReliableStream::Control, &bytes);
-        if let Ok(out) = est.session.poll_runtime(std::time::Instant::now(), MAX_BURST_BYTES, 0) {
-            for pkt in out.datagrams {
-                let _ = est.transport.send(pkt.bytes).await;
-            }
+    let _ = tokio::time::timeout(Duration::from_millis(150), async {
+        for packet in est.session.disconnect_packets() {
+            let _ = est.transport.send(packet).await;
         }
-    }
+    }).await;
 }
 
 fn emit_state(transport: &ActiveTransport, state: &str, detail: Option<&str>, sink: &CallbackSink) {
@@ -1590,10 +1534,11 @@ async fn connect_mode_assist(
                 .route
                 .direct_path()
                 .map(|dp| classify_direct_path_kind(dp.kind, dp.remote_addr))
-                .unwrap_or("turn_udp"),
+                .or_else(|| conn.route.active_relay_protocol().map(turn_protocol_label))
+                .unwrap_or("relay"),
             route: conn.route,
         },
-        session_id: [0u8; 16],
+        session_id: conn.session_id,
         upgrade_rx: Some(conn.upgrade_rx),
         _upgrade_job: None,
         _hub_guard: None,
@@ -1884,6 +1829,7 @@ pub(crate) async fn connect_mode_group_wan(
     ];
     let deadline = started_wait + Duration::from_secs(12);
     let mut next_resend = 0usize;
+    let mut inbox = GroupAnswerInbox::new(sid);
     let answer = loop {
         let step_deadline = if next_resend < resend_at.len() {
             resend_at[next_resend].min(deadline)
@@ -1910,12 +1856,8 @@ pub(crate) async fn connect_mode_group_wan(
                 continue;
             }
             if let Ok(sig) = open_group_signal(secret, &peer_id, local_id, &s_label, &ciphertext) {
-                match sig {
-                    V5Signal::SessionAnswer(ans) => break ans,
-                    V5Signal::SessionClose(close) => {
-                        anyhow::bail!(close.reason);
-                    }
-                    _ => {}
+                if let Some(answer) = inbox.receive(sig)? {
+                    break answer;
                 }
             }
         }
@@ -1964,7 +1906,7 @@ pub(crate) async fn connect_mode_group_wan(
 
     let started = tokio::time::Instant::now();
     let has_turn = race.custom.is_some() || race.cloudflare.is_some();
-    let path = if !opts.prefer_relay && !has_turn {
+    let path = if !has_turn {
         let d = tokio::time::timeout(
             Duration::from_secs(8),
             coordinator.run_with_window(&answer.candidates, LONG_PUNCH_WINDOW),
@@ -1973,7 +1915,7 @@ pub(crate) async fn connect_mode_group_wan(
         .context("P2P 打洞超时")?
         .ok_or_else(|| anyhow!("未能建立 P2P 直连且无可用 TURN 中继"))?;
         ConnectionPath::Direct(d)
-    } else if opts.prefer_relay && has_turn {
+    } else if opts.prefer_relay {
         ConnectionPath::Relay(race.activate(started).await?)
     } else {
         race.connect(&coordinator, &answer.candidates).await?
@@ -2003,7 +1945,7 @@ pub(crate) async fn connect_mode_group_wan(
             let SocketAddr::V4(relayed) = alloc.relayed_addr else {
                 anyhow::bail!("TURN 中继需要 IPv4 地址");
             };
-            let _ = send_group_signal(
+            send_group_signal(
                 &cmd_tx,
                 secret,
                 local_id,
@@ -2017,11 +1959,12 @@ pub(crate) async fn connect_mode_group_wan(
                     },
                 }),
             )
-            .await;
-            let peer_relay = if let Some(relay) = answer.candidates.relay_v4.first() {
-                *relay
+            .await
+            .context("发送 TURN 中继候选失败")?;
+            let peer_relay = if let Some(relay) = inbox.peer_relay(&answer) {
+                relay
             } else {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                 loop {
                     let event = signal_source.recv_until(deadline).await?
                         .context("等待对端 TURN 中继候选超时")?;
@@ -2031,18 +1974,17 @@ pub(crate) async fn connect_mode_group_wan(
                     if device_id != peer_id || session_id != s_label {
                         continue;
                     }
-                    match open_group_signal(secret, &peer_id, local_id, &s_label, &ciphertext) {
-                        Ok(V5Signal::PunchUpdate(update)) if update.session_id == sid => {
-                            if let Some(relay) = update.candidates.relay_v4.first() {
-                                break *relay;
-                            }
+                    if let Ok(sig) = open_group_signal(secret, &peer_id, local_id, &s_label, &ciphertext) {
+                        inbox.receive(sig)?;
+                        if let Some(relay) = inbox.peer_relay(&answer) {
+                            break relay;
                         }
-                        Ok(V5Signal::SessionClose(close)) => anyhow::bail!(close.reason),
-                        _ => {}
                     }
                 }
             };
-            let route = MigratingRoute::new(alloc.attach(peer_relay.into()).await?);
+            let route = MigratingRoute::new(
+                alloc.attach(peer_relay.into()).await.context("建立 TURN 中继通道失败")?,
+            );
             session.set_route(Route::Relay);
             let (utx, urx) = watch::channel(None);
             let coord = coordinator.clone();

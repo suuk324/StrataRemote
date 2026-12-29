@@ -1,5 +1,5 @@
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "controller-wan")]
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,7 +20,9 @@ const REALM: &str = "strata-loopback";
 
 fn bound() -> Result<UdpSocket> {
     let socket = UdpSocket::bind("127.0.0.1:0")?;
-    socket.set_read_timeout(Some(Duration::from_millis(5)))?;
+    // This fixture multiplexes two directions on one thread. Waiting on one
+    // UDP socket must not delay forwarding queued packets from the other.
+    socket.set_nonblocking(true)?;
     Ok(socket)
 }
 
@@ -105,11 +107,9 @@ fn exercise(path: TurnPath) -> Result<()> {
                         }
                     }
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
                 Err(error) => return Err(error.into()),
             }
             send_all(&owner_udp, owner.tick(Instant::now())?.0)?;
@@ -122,9 +122,8 @@ fn exercise(path: TurnPath) -> Result<()> {
     let relay = bound()?;
     relay.connect(owner_addr)?;
     let published = relay.local_addr()?;
-    let renewed = Arc::new(AtomicBool::new(false));
-    let observed_renewal = renewed.clone();
     let relay_task = thread::spawn(move || -> Result<()> {
+        let mut observed_renewal = false;
         let key = compute_turn_ha1(USER, REALM, PASSWORD);
         let mut nonce = "nonce-one";
         let mut viewer_bound = None;
@@ -195,7 +194,7 @@ fn exercise(path: TurnPath) -> Result<()> {
                                 )
                             }
                             MSG_REFRESH_REQ if request == build_refresh_request(&id, 0, &auth) => {
-                                assert!(observed_renewal.load(Ordering::Acquire));
+                                assert!(observed_renewal);
                                 return Ok(());
                             }
                             MSG_REFRESH_REQ => {
@@ -204,7 +203,7 @@ fn exercise(path: TurnPath) -> Result<()> {
                                     nonce = "nonce-two";
                                     error_response(MSG_REFRESH_ERR, &id, 438, nonce)
                                 } else {
-                                    observed_renewal.store(true, Ordering::Release);
+                                    observed_renewal = true;
                                     let mut attrs = Vec::new();
                                     push_attr(&mut attrs, ATTR_LIFETIME, &600u32.to_be_bytes());
                                     finalize_stun_turn_packet(
@@ -220,11 +219,9 @@ fn exercise(path: TurnPath) -> Result<()> {
                         server.send_to(&response, from)?;
                     }
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
                 Err(error) => return Err(error.into()),
             }
             if let (Some(viewer), Some(length)) =
@@ -254,10 +251,12 @@ fn exercise(path: TurnPath) -> Result<()> {
             } else {
                 TurnSocket::tcp(address, &|| false)?
             };
-            TurnRelay::open_on(socket, owner_addr, USER, PASSWORD, || false)?
+            TurnRelay::open_on(socket, owner_addr, USER, PASSWORD, || false)
+                .context("opening the loopback stream relay")?
         }
     };
     assert_eq!(route.relayed_addr(), published);
+    let initial_refresh = route.next_refresh();
     let mut client = StreamClient::connect_relayed(
         route,
         ConnectionIdentity {
@@ -275,20 +274,35 @@ fn exercise(path: TurnPath) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut first_frame = false;
     while Instant::now() < deadline {
-        for event in client.poll()? {
+        for event in client.poll().context("polling the loopback viewer")? {
             if let StreamEvent::Frame(frame) = event {
                 assert_eq!(frame.data, vec![0x29; 2500]);
                 first_frame = true;
             }
         }
-        if first_frame && renewed.load(Ordering::Acquire) {
-            assert_eq!(client.close()?, CloseOutcome::Confirmed);
-            owner_task.join().expect("owner thread panicked")?;
+        // The server seeing a request doesn't mean its response has been
+        // accepted. Closing early can race the bridge writing that response.
+        if first_frame
+            && client
+                .relay_refresh_at()
+                .is_some_and(|t| t > initial_refresh)
+        {
+            let outcome = client.close().context("closing the loopback viewer")?;
+            assert_eq!(outcome, CloseOutcome::Confirmed);
+            owner_task
+                .join()
+                .expect("owner thread panicked")
+                .context("loopback owner")?;
             #[cfg(feature = "controller-wan")]
             if let Some(task) = stream_task {
-                task.join().expect("stream fixture panicked")?;
+                task.join()
+                    .expect("stream fixture panicked")
+                    .context("loopback stream bridge")?;
             }
-            return relay_task.join().expect("relay thread panicked");
+            return relay_task
+                .join()
+                .expect("relay thread panicked")
+                .context("loopback relay");
         }
     }
     anyhow::bail!("relay did not forward media and renew in time");
@@ -351,8 +365,9 @@ fn bridge_stream(
     path: TurnPath,
 ) -> Result<()> {
     let (tcp, _) = listener.accept()?;
-    tcp.set_read_timeout(Some(Duration::from_millis(15)))?;
-    tcp.set_write_timeout(Some(Duration::from_secs(1)))?;
+    // The same thread handles the reverse path. Don't block on the next
+    // request while the client is already waiting for the previous reply.
+    tcp.set_nonblocking(true)?;
     tcp.set_nodelay(true)?;
     let upstream = bound()?;
     upstream.connect(server)?;
@@ -370,9 +385,13 @@ fn pump(mut stream: impl std::io::Read + std::io::Write, upstream: UdpSocket) ->
     let mut pending = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
+        let mut idle = true;
         match stream.read(&mut incoming) {
             Ok(0) => anyhow::bail!("fixture stream closed before TURN release"),
-            Ok(length) => pending.extend_from_slice(&incoming[..length]),
+            Ok(length) => {
+                pending.extend_from_slice(&incoming[..length]);
+                idle = false;
+            }
             Err(error)
                 if matches!(
                     error.kind(),
@@ -389,13 +408,21 @@ fn pump(mut stream: impl std::io::Read + std::io::Write, upstream: UdpSocket) ->
                 return Ok(());
             }
         }
-        if let Some(length) = read_udp(&upstream, &mut relay)? {
+        // Bound the burst so both directions can progress.
+        for _ in 0..32 {
+            let Some(length) = read_udp(&upstream, &mut relay)? else {
+                break;
+            };
+            idle = false;
             let response = encode_turn_tcp_frame(&relay[..length]);
             // Split the header across actual writes before sending the remainder.
             stream.write_all(&response[..3])?;
             stream.flush()?;
             stream.write_all(&response[3..])?;
             stream.flush()?;
+        }
+        if idle {
+            thread::sleep(Duration::from_millis(1));
         }
     }
     anyhow::bail!("fixture stream never received TURN release")

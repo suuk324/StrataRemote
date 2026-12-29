@@ -1,10 +1,11 @@
 use super::*;
 use crate::directory::{GroupCardPayload, LanPeerInput};
 use crate::session_runner::{
-    build_diag_json, decompress_cursor_rgba, AudioReorderBuffer, EVENT_CONTROL, EVENT_CURSOR,
+    build_diag_json, decompress_cursor_rgba, EVENT_CONTROL, EVENT_CURSOR,
     EVENT_DEVICES, EVENT_GAMEPAD_HAPTICS, EVENT_HUB_STATUS, EVENT_STATE, EVENT_TELEMETRY,
     EVENT_WORKER_TEST,
 };
+use strata_core::v5::audio::AudioReorderBuffer;
 use base64::Engine as _;
 use flate2::write::{DeflateEncoder, ZlibEncoder};
 use flate2::Compression;
@@ -226,6 +227,33 @@ fn cursor_rgba_decompresses_both_raw_deflate_and_zlib() {
         ..raw_shape
     };
     assert_eq!(decompress_cursor_rgba(&zlib_shape).as_deref(), Some(&rgba[..]));
+}
+
+#[test]
+fn cursor_ffi_rejects_partial_or_oversized_bitmaps_before_delivery() {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(&[0x45; 256 * 256 * 4]).unwrap();
+    let mut shape = CursorShape {
+        id: 1,
+        width: 256,
+        height: 256,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        rgba_deflate: encoder.finish().unwrap(),
+    };
+    assert_eq!(decompress_cursor_rgba(&shape).unwrap().len(), 256 * 256 * 4);
+    for (width, height) in [(257, 256), (u16::MAX, u16::MAX), (0, 256), (255, 256)] {
+        shape.width = width;
+        shape.height = height;
+        assert!(decompress_cursor_rgba(&shape).is_none());
+    }
+    shape.width = 256;
+    shape.height = 256;
+    shape.rgba_deflate.push(0);
+    assert!(decompress_cursor_rgba(&shape).is_none());
+    shape.rgba_deflate.pop();
+    shape.rgba_deflate.pop();
+    assert!(decompress_cursor_rgba(&shape).is_none());
 }
 
 #[test]
@@ -1096,13 +1124,103 @@ fn v5_0_3_hot_upgrade_single_switch_and_client_silent_timeout() {
 }
 
 #[tokio::test]
+async fn disconnect_preempts_a_full_session_queue() {
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(SessionCommand::NetworkChanged).unwrap();
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let mut inbox = SessionInbox::new(rx, stop.clone());
+    stop.notify_one();
+    assert!(matches!(inbox.recv().await, Some(SessionCommand::Disconnect)));
+}
+
+fn network_change_fixture(capacity: usize) -> (StrataRtcHandle, SessionInbox) {
+    let (cmd_tx, cmd_rx) = mpsc::channel(capacity);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let inbox = SessionInbox::new(cmd_rx, stop.clone());
+    let handle = StrataRtcHandle {
+        cmd_tx,
+        stop,
+        network_changed: inbox.network_notifier(),
+        task: None,
+        alive: Arc::new(AtomicBool::new(true)),
+    };
+    (handle, inbox)
+}
+
+#[tokio::test]
+async fn network_change_survives_a_full_command_queue() {
+    let (mut handle, mut inbox) = network_change_fixture(1);
+    handle.cmd_tx.try_send(SessionCommand::InputEvents(Vec::new())).unwrap();
+    strata_rtc_network_changed(&mut handle);
+    assert!(matches!(inbox.recv().await, Some(SessionCommand::NetworkChanged)));
+}
+
+#[tokio::test]
+async fn network_change_preserves_queued_reliable_data_on_the_original_session() {
+    let (mut handle, mut inbox) = network_change_fixture(4);
+    for cmd in [
+        SessionCommand::ControlJson { stream: ReliableStream::Bulk, bytes: vec![1] },
+        SessionCommand::InputEvents(vec![]),
+        SessionCommand::MicOpus(vec![2]),
+        SessionCommand::ControlJson { stream: ReliableStream::Control, bytes: vec![3] },
+    ] {
+        handle.cmd_tx.try_send(cmd).unwrap();
+    }
+    strata_rtc_network_changed(&mut handle);
+    assert!(matches!(inbox.recv().await, Some(SessionCommand::NetworkChanged)));
+    let mut saved = Vec::new();
+    assert!(inbox.preserve_before_roam(|stream, data| saved.push((stream, data.to_vec()))).is_none());
+    assert_eq!(saved, [(ReliableStream::Bulk, vec![1]), (ReliableStream::Control, vec![3])]);
+    assert!(inbox.preserve_before_roam(|_, _| panic!("duplicated command")).is_none());
+}
+
+#[tokio::test]
+async fn network_change_burst_is_coalesced_and_stop_wins() {
+    let (mut handle, mut inbox) = network_change_fixture(8);
+    for _ in 0..4 {
+        strata_rtc_network_changed(&mut handle);
+    }
+    handle.cmd_tx.try_send(SessionCommand::InputEvents(Vec::new())).unwrap();
+    assert!(matches!(inbox.recv().await, Some(SessionCommand::NetworkChanged)));
+    assert!(matches!(inbox.recv().await, Some(SessionCommand::InputEvents(_))));
+    strata_rtc_network_changed(&mut handle);
+    strata_rtc_disconnect(&mut handle);
+    assert!(matches!(inbox.recv().await, Some(SessionCommand::Disconnect)));
+}
+
+#[tokio::test]
+async fn network_change_during_recovery_survives_the_cancel_waiter() {
+    use crate::session_runner::{recover_with_backoff, RecoveryOutcome};
+    let (mut handle, mut inbox) = network_change_fixture(8);
+    let result = recover_with_backoff(&mut inbox, || async {
+        tokio::task::yield_now().await;
+        Ok(())
+    });
+    let (outcome, _) = tokio::join!(biased; result, async {
+        strata_rtc_network_changed(&mut handle);
+    });
+    assert!(matches!(outcome.unwrap(), RecoveryOutcome::Connected(())));
+    handle.cmd_tx.try_send(SessionCommand::InputEvents(Vec::new())).unwrap();
+    assert!(matches!(inbox.recv().await, Some(SessionCommand::NetworkChanged)));
+}
+
+#[tokio::test]
+async fn network_change_cannot_restart_a_closed_session() {
+    let (mut handle, mut inbox) = network_change_fixture(1);
+    strata_rtc_network_changed(&mut handle);
+    handle.cmd_tx = mpsc::channel(1).0;
+    assert!(inbox.recv().await.is_none());
+}
+
+#[tokio::test]
 async fn v5_0_5_recover_with_backoff_schedule_and_instant_disconnect_cancel() {
     use crate::session_runner::{recover_with_backoff, CancelReason, RecoveryOutcome};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     // 1) Retry schedule: attempt 1 -> +450ms -> attempt 2 -> +900ms -> attempt 3 succeeds.
-    let (_tx1, mut rx1) = mpsc::channel(8);
+    let (_tx1, rx1) = mpsc::channel(8);
+    let mut rx1 = SessionInbox::new(rx1, Default::default());
     let attempts = Arc::new(AtomicUsize::new(0));
     let timestamps = Arc::new(Mutex::new(Vec::<Instant>::new()));
     let a_clone = attempts.clone();
@@ -1137,7 +1255,8 @@ async fn v5_0_5_recover_with_backoff_schedule_and_instant_disconnect_cancel() {
     );
 
     // 2) Disconnect during 450ms backoff sleep aborts immediately without waiting 450ms.
-    let (tx2, mut rx2) = mpsc::channel(8);
+    let (tx2, rx2) = mpsc::channel(8);
+    let mut rx2 = SessionInbox::new(rx2, Default::default());
     let started = Instant::now();
     let trigger = tx2.clone();
     let outcome2 = recover_with_backoff(&mut rx2, || {
@@ -1163,7 +1282,8 @@ async fn v5_0_5_recover_with_backoff_schedule_and_instant_disconnect_cancel() {
     );
 
     // 3) Disconnect preceded by InputEvents during a stalled attempt aborts immediately.
-    let (tx3, mut rx3) = mpsc::channel(8);
+    let (tx3, rx3) = mpsc::channel(8);
+    let mut rx3 = SessionInbox::new(rx3, Default::default());
     tx3.send(SessionCommand::InputEvents(Vec::new())).await.unwrap();
     let trigger3 = tx3.clone();
     tokio::spawn(async move {
@@ -1440,12 +1560,93 @@ async fn v5_0_5_try_network_roam_two_waves_and_aead_validation() {
     host_task.await.unwrap();
     assert!(ok, "try_network_roam should recover via second probe at 180ms");
     let elapsed = started.elapsed();
+    let report = est.session.poll_runtime(
+        std::time::Instant::now() + Duration::from_secs(1), 0, 0
+    ).unwrap().telemetry.unwrap();
+    let rtt_ms = report.rtt_ms.unwrap();
+    eprintln!("roam total={elapsed:?}, responding probe RTT={rtt_ms:.3}ms");
+    assert!(rtt_ms + 150.0 < elapsed.as_secs_f64() * 1000.0, "retry wait counted as RTT");
     assert!(
         elapsed >= Duration::from_millis(160) && elapsed < Duration::from_millis(600),
         "unexpected roam timing: {elapsed:?}"
     );
     let _ = SessionRole::Host;
     let _ = Session::new;
+}
+
+#[tokio::test]
+async fn idle_mobile_session_retries_lost_sources_before_telemetry_tick() {
+    use lumadesk_proto::media::UdpEnvelopeHeader;
+    let host = HostIdentity::generate();
+    let ctrl = HostIdentity::generate();
+    let group = GroupSecret::generate();
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = OfflinePeer {
+        local_id: "host-idle",
+        peer_id: "ctrl-idle",
+        pinned_peer: ctrl.public_bytes(),
+    };
+    let opts = ConnectOptions {
+        mode: "lan".into(),
+        stream_mode: "headless".into(),
+        local_device_id: peer.peer_id.into(),
+        peer_id: peer.local_id.into(),
+        group_code: group.code().to_string(),
+        lan_peer: Some(LanPeerInput {
+            device_id: peer.local_id.into(),
+            lan_ips: vec!["127.0.0.1".into()],
+            media_port: sock.local_addr().unwrap().port(),
+            ed25519_hex: Some(hex::encode(host.public_bytes())),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let profile = crate::session_runner::build_stream_profile(&opts);
+    let ctx = GroupContextSnapshot {
+        identity: Some(ctrl),
+        pinned_peer: Some(host.public_bytes()),
+        ..Default::default()
+    };
+    let callbacks = FfiCallbacks { event: None, video: None, audio: None };
+    let sink = CallbackSink::new(callbacks, std::ptr::null_mut(), Arc::new(AtomicBool::new(true)));
+    let (_tx, rx) = mpsc::channel(8);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let inbox = SessionInbox::new(rx, stop.clone());
+    let client = tokio::spawn(run_v5_session(opts, ctx, inbox, sink));
+    let mut accepted = accept_offline(
+        &sock,
+        &peer,
+        &host,
+        HostAuth::Group(&group),
+        profile,
+        NatProfile { mapping: Mapping::Cone, port_stride: None },
+        tokio::time::Instant::now() + Duration::from_secs(3),
+    ).await.unwrap();
+    // Drop the first encrypted request. Withhold all other traffic, including
+    // heartbeat replies, so only the client's own timer can wake the sender.
+    let delay = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut buf = [0; 1500];
+        let mut dropped_at = None;
+        loop {
+            let (len, _) = sock.recv_from(&mut buf).await.unwrap();
+            let bytes = &buf[..len];
+            if UdpEnvelopeHeader::from_bytes(bytes).unwrap().channel != UdpChannel::ReliableControl {
+                continue;
+            }
+            if let Some(at) = dropped_at {
+                let delay = std::time::Instant::now().duration_since(at);
+                let Received::Reliable(ReliableStream::Control, messages) =
+                    accepted.session.receive(bytes).unwrap() else { panic!("expected control"); };
+                assert_eq!(messages, [br#"{"type":"sources"}"#]);
+                break delay;
+            }
+            dropped_at = Some(std::time::Instant::now());
+        }
+    }).await.unwrap();
+    stop.notify_one();
+    client.await.unwrap();
+    eprintln!("mobile idle loss recovery took {delay:?}");
+    assert!(delay < Duration::from_millis(300));
 }
 
 #[tokio::test]
@@ -1536,7 +1737,8 @@ async fn v5_0_5_network_changed_sends_hub_reconnect_and_supports_disconnect() {
     let (cbs, ctx) = cap.callbacks();
     let sink = CallbackSink::new(cbs.into(), ctx, Arc::new(AtomicBool::new(true)));
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
-    let session_task = tokio::spawn(run_v5_session(opts, group_ctx, cmd_rx, sink));
+    let inbox = SessionInbox::new(cmd_rx, Default::default());
+    let session_task = tokio::spawn(run_v5_session(opts, group_ctx, inbox, sink));
 
     tokio::time::timeout(Duration::from_secs(3), async {
         while !cap
@@ -1759,24 +1961,40 @@ fn v5_1_0_strata_test_worker_emits_event_worker_test() {
 }
 
 #[test]
+fn audio_lower_sequence_does_not_extend_an_older_gap() {
+    let cap = CapturedEvents::default();
+    let (cbs, ctx) = cap.callbacks();
+    let sink = CallbackSink::new(cbs.into(), ctx, Arc::new(AtomicBool::new(true)));
+    let mut buf = AudioReorderBuffer::default();
+    let start = std::time::Instant::now();
+    buf.push(1, vec![1], start, |data| sink.emit_audio(data));
+    buf.push(5, vec![5], start, |data| sink.emit_audio(data));
+    buf.push(6, vec![6], start, |data| sink.emit_audio(data));
+    buf.push(4, vec![4], start + Duration::from_millis(15), |data| sink.emit_audio(data));
+    assert_eq!(*cap.audios.lock().unwrap(), vec![vec![1]]);
+    buf.flush_timeout(start + Duration::from_millis(16), |data| sink.emit_audio(data));
+    assert_eq!(*cap.audios.lock().unwrap(), vec![vec![1], vec![], vec![], vec![4], vec![5], vec![6]]);
+}
+
+#[test]
 fn v5_1_1_audio_reorder_buffer_orders_conceals_losses_and_resets() {
     let cap = CapturedEvents::default();
     let (cbs, ctx) = cap.callbacks();
     let sink = CallbackSink::new(cbs.into(), ctx, Arc::new(AtomicBool::new(true)));
-    let mut buf = AudioReorderBuffer::new();
+    let mut buf = AudioReorderBuffer::default();
     let t0 = std::time::Instant::now();
 
     // 1. In-order emits immediately (0ms added latency)
-    buf.push(0, vec![10], t0, &sink);
-    buf.push(1, vec![11], t0, &sink);
+    buf.push(0, vec![10], t0, |data| sink.emit_audio(data));
+    buf.push(1, vec![11], t0, |data| sink.emit_audio(data));
     assert_eq!(*cap.audios.lock().unwrap(), vec![vec![10], vec![11]]);
 
     // 2. Out-of-order: seq 3 arrives before seq 2; wait up to 16ms, then emit [2, 3]
-    buf.push(3, vec![13], t0, &sink);
-    assert!(buf.has_pending());
+    buf.push(3, vec![13], t0, |data| sink.emit_audio(data));
+    assert!(buf.deadline().is_some());
     assert_eq!(cap.audios.lock().unwrap().len(), 2);
-    buf.push(2, vec![12], t0 + Duration::from_millis(4), &sink);
-    assert!(!buf.has_pending());
+    buf.push(2, vec![12], t0 + Duration::from_millis(4), |data| sink.emit_audio(data));
+    assert!(buf.deadline().is_none());
     assert_eq!(
         *cap.audios.lock().unwrap(),
         vec![vec![10], vec![11], vec![12], vec![13]]
@@ -1784,12 +2002,12 @@ fn v5_1_1_audio_reorder_buffer_orders_conceals_losses_and_resets() {
 
     // 3. Confirmed loss after 16ms emits empty PLC `&[]` (capped at 4 slots) and drains tail
     let t1 = t0 + Duration::from_millis(20);
-    buf.push(10, vec![20], t1, &sink); // expected=4, gap=6 -> capped at 4 PLC slots after 16ms
-    buf.push(11, vec![21], t1 + Duration::from_millis(2), &sink);
-    buf.flush_timeout(t1 + Duration::from_millis(10), &sink);
-    assert!(buf.has_pending(), "must wait at least 16ms before declaring loss");
-    buf.flush_timeout(t1 + Duration::from_millis(16), &sink);
-    assert!(!buf.has_pending());
+    buf.push(10, vec![20], t1, |data| sink.emit_audio(data)); // expected=4, gap=6 -> capped at 4 PLC slots after 16ms
+    buf.push(11, vec![21], t1 + Duration::from_millis(2), |data| sink.emit_audio(data));
+    buf.flush_timeout(t1 + Duration::from_millis(10), |data| sink.emit_audio(data));
+    assert!(buf.deadline().is_some(), "must wait at least 16ms before declaring loss");
+    buf.flush_timeout(t1 + Duration::from_millis(16), |data| sink.emit_audio(data));
+    assert!(buf.deadline().is_none());
     assert_eq!(
         *cap.audios.lock().unwrap(),
         vec![
@@ -1807,16 +2025,25 @@ fn v5_1_1_audio_reorder_buffer_orders_conceals_losses_and_resets() {
     );
 
     // 4. Reset re-anchors sequence on reconnect / route rebuild
-    buf.push(13, vec![23], t1 + Duration::from_millis(20), &sink);
-    assert!(buf.has_pending());
+    buf.push(13, vec![23], t1 + Duration::from_millis(20), |data| sink.emit_audio(data));
+    assert!(buf.deadline().is_some());
     buf.reset();
-    assert!(!buf.has_pending());
-    buf.push(0, vec![99], t1 + Duration::from_millis(25), &sink);
+    assert!(buf.deadline().is_none());
+    buf.push(0, vec![99], t1 + Duration::from_millis(25), |data| sink.emit_audio(data));
     assert_eq!(cap.audios.lock().unwrap().last().unwrap(), &vec![99]);
 }
 
 #[test]
 fn v5_1_1_gamepad_haptics_emits_event_9_over_ffi() {
+    check_haptics_and_close(false);
+}
+
+#[test]
+fn ffi_immediate_destroy_delivers_close_to_the_connected_host() {
+    check_haptics_and_close(true);
+}
+
+fn check_haptics_and_close(explicit_disconnect: bool) {
     let cap = CapturedEvents::default();
     let (cbs, ctx) = cap.callbacks();
 
@@ -1864,7 +2091,15 @@ fn v5_1_1_gamepad_haptics_emits_event_9_over_ffi() {
                 if let Ok(Ok((n, _from))) =
                     tokio::time::timeout(Duration::from_millis(20), udp.recv_from(&mut buf)).await
                 {
-                    let _ = host.session.receive(&buf[..n]);
+                    match host.session.receive(&buf[..n]) {
+                        Ok(Received::Realtime(UdpChannel::SessionClose, _)) => return true,
+                        Ok(Received::Reliable(ReliableStream::Control, messages))
+                            if messages.iter().any(|message| {
+                                serde_json::from_slice::<Value>(message)
+                                    .is_ok_and(|v| v["type"] == "disconnect")
+                            }) => return true,
+                        _ => {}
+                    }
                 }
                 if let Ok(out) = host.session.poll_runtime(std::time::Instant::now(), 1200, 1200) {
                     for dg in out.datagrams {
@@ -1872,6 +2107,7 @@ fn v5_1_1_gamepad_haptics_emits_event_9_over_ffi() {
                     }
                 }
             }
+            false
         });
         (port, host_task)
     });
@@ -1928,8 +2164,11 @@ fn v5_1_1_gamepad_haptics_emits_event_9_over_ffi() {
     assert_eq!(haptics[0]["large_motor"], 210);
     assert_eq!(haptics[0]["small_motor"], 85);
 
-    strata_rtc_disconnect(rtc);
+    if explicit_disconnect {
+        strata_rtc_disconnect(rtc);
+    }
     strata_rtc_destroy(rtc);
     strata_group_destroy(group);
-    let _ = rt.block_on(host_task);
+    let closed = rt.block_on(host_task).unwrap();
+    assert!(closed, "host received no disconnect after immediate destroy");
 }

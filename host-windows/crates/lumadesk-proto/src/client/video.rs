@@ -10,6 +10,7 @@ use crate::MAX_VIDEO_SHARD_PAYLOAD;
 const MAX_BUFFERED_FRAMES: usize = 12;
 const MAX_FRAME_BYTES: usize = 3 * 1024 * 1024;
 const REORDER_WINDOW: Duration = Duration::from_millis(55);
+const ASSEMBLY_TIMEOUT: Duration = REORDER_WINDOW.saturating_mul(2);
 
 #[derive(Debug)]
 pub struct EncodedFrame {
@@ -56,6 +57,17 @@ impl VideoReceiver {
         self.last_frame = Some(first_video_frame_id.wrapping_sub(1));
     }
 
+    // This must also run on a poll without new video. Otherwise an incomplete
+    // last update to a static desktop never causes a keyframe request.
+    fn expire_incomplete(&mut self, now: Instant) {
+        let before = self.pending.len();
+        self.pending
+            .retain(|_, frame| now.saturating_duration_since(frame.first_at) < ASSEMBLY_TIMEOUT);
+        if self.pending.len() != before {
+            self.synchronized = false;
+        }
+    }
+
     pub fn push(&mut self, shard: VideoShard, now: Instant) {
         let id = shard.frame_id;
         if self.last_frame.is_some_and(|last| !comes_after(id, last))
@@ -80,12 +92,22 @@ impl VideoReceiver {
         {
             return;
         }
-        self.pending
-            .retain(|_, frame| now.duration_since(frame.first_at) < REORDER_WINDOW * 2);
-        if !self.pending.contains_key(&id) && self.pending.len() >= MAX_BUFFERED_FRAMES {
-            return;
-        }
+        self.expire_incomplete(now);
         let keyframe = shard.is_keyframe();
+        if !self.pending.contains_key(&id) && self.pending.len() >= MAX_BUFFERED_FRAMES {
+            if !keyframe {
+                return;
+            }
+            // A burst of incomplete P frames must not block the recovery frame.
+            let oldest = self
+                .pending
+                .iter()
+                .min_by_key(|(_, f)| (f.keyframe, f.first_at))
+                .map(|(&id, _)| id)
+                .unwrap();
+            self.pending.remove(&oldest);
+            self.synchronized = false;
+        }
         let frame = self.pending.entry(id).or_insert_with(|| PartialFrame {
             first_at: now,
             timestamp_us: shard.timestamp_us,
@@ -110,30 +132,41 @@ impl VideoReceiver {
         }
         frame.shards[index] = Some(shard.data);
         frame.received += 1;
-        if frame.received < data_count || self.ready.len() >= MAX_BUFFERED_FRAMES {
+        if frame.received < data_count {
             return;
         }
         if decode_missing_data(&mut frame.shards, data_count, total - data_count).is_err() {
             return;
+        }
+        let frame = self.pending.remove(&id).unwrap();
+        if self.ready.len() >= MAX_BUFFERED_FRAMES {
+            if !keyframe {
+                return;
+            }
+            let oldest = self
+                .ready
+                .iter()
+                .min_by_key(|(_, (at, f))| (f.keyframe, *at))
+                .map(|(&id, _)| id)
+                .unwrap();
+            self.ready.remove(&oldest);
+        }
+        let mut data = Vec::with_capacity(frame_bytes);
+        for bytes in frame.shards.into_iter().take(data_count).flatten() {
+            data.extend_from_slice(&bytes[..bytes.len().min(frame_bytes - data.len())]);
         }
         let ready = EncodedFrame {
             id,
             timestamp_us: frame.timestamp_us,
             codec: frame.codec,
             keyframe,
-            data: frame.shards[..data_count]
-                .iter()
-                .flatten()
-                .flatten()
-                .copied()
-                .take(frame_bytes)
-                .collect(),
+            data,
         };
         self.ready.insert(id, (frame.first_at, ready));
-        self.pending.remove(&id);
     }
 
     pub fn drain(&mut self, now: Instant) -> Vec<EncodedFrame> {
+        self.expire_incomplete(now);
         let mut output = Vec::new();
         loop {
             if self.synchronized {
@@ -156,8 +189,17 @@ impl VideoReceiver {
             let frame_id = if self.synchronized {
                 self.last_frame.unwrap().wrapping_add(1)
             } else {
-                self.ready.retain(|_, (_, frame)| frame.keyframe);
-                let Some((&id, _)) = self.ready.iter().min_by_key(|(_, (at, _))| *at) else {
+                // Small P frames can finish before the larger IDR they depend
+                // on. Keep them briefly, but only a keyframe can restart output.
+                self.ready.retain(|_, (at, frame)| {
+                    frame.keyframe || now.saturating_duration_since(*at) < ASSEMBLY_TIMEOUT
+                });
+                let Some((&id, _)) = self
+                    .ready
+                    .iter()
+                    .filter(|(_, (_, frame))| frame.keyframe)
+                    .min_by_key(|(_, (at, _))| *at)
+                else {
                     break;
                 };
                 id
@@ -238,5 +280,97 @@ mod tests {
         submit(&mut receiver, 3, true, late, false);
         assert_eq!(receiver.drain(late)[0].id, 3);
         assert!(!receiver.needs_keyframe());
+    }
+
+    fn split_frame(id: u32, keyframe: bool) -> Vec<VideoShard> {
+        packetize_video_frame(
+            id,
+            u64::from(id),
+            VideoCodecId::H264,
+            keyframe,
+            0,
+            &[7; 2200],
+            false,
+            0.0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn silent_incomplete_tail_requests_a_keyframe_but_a_static_picture_does_not() {
+        let mut rx = VideoReceiver::default();
+        let now = Instant::now();
+        submit(&mut rx, 1, true, now, false);
+        assert_eq!(rx.drain(now).len(), 1);
+        let later = now + Duration::from_secs(3600);
+        assert!(rx.drain(later).is_empty());
+        assert!(!rx.needs_keyframe());
+        rx.push(split_frame(2, false).remove(0), later);
+        assert!(rx.drain(later + REORDER_WINDOW).is_empty());
+        assert!(!rx.needs_keyframe());
+        let expired = later + REORDER_WINDOW * 2;
+        assert!(rx.drain(expired).is_empty());
+        assert!(
+            rx.needs_keyframe(),
+            "a final partial frame must not stall indefinitely"
+        );
+        assert!(rx.pending.is_empty());
+        submit(&mut rx, 3, true, expired, false);
+        assert_eq!(rx.drain(expired)[0].id, 3);
+        assert!(!rx.needs_keyframe());
+    }
+
+    #[test]
+    fn last_fragment_just_before_expiry_preserves_sync() {
+        let mut rx = VideoReceiver::default();
+        let now = Instant::now();
+        submit(&mut rx, 0, true, now, false);
+        rx.drain(now);
+        let mut parts = split_frame(1, false);
+        rx.push(parts.pop().unwrap(), now);
+        let before = now + REORDER_WINDOW * 2 - Duration::from_micros(1);
+        assert!(rx.drain(before).is_empty());
+        rx.push(parts.pop().unwrap(), before);
+        assert_eq!(rx.drain(before)[0].data, vec![7; 2200]);
+        rx.drain(now + Duration::from_secs(1));
+        assert!(!rx.needs_keyframe());
+    }
+
+    #[test]
+    fn early_prediction_survives_a_late_keyframe_across_id_wrap() {
+        let mut rx = VideoReceiver::default();
+        let now = Instant::now();
+        rx.start_format(u32::MAX);
+        let mut key = split_frame(u32::MAX, true);
+        rx.push(key.pop().unwrap(), now);
+        submit(&mut rx, 0, false, now, false);
+        assert!(rx.drain(now).is_empty());
+        let later = now + Duration::from_millis(20);
+        rx.push(key.pop().unwrap(), later);
+        let ids: Vec<_> = rx.drain(later).iter().map(|frame| frame.id).collect();
+        assert_eq!(ids, [u32::MAX, 0]);
+    }
+
+    #[test]
+    fn full_queues_admit_a_recovery_keyframe_and_old_predictions_expire() {
+        let mut rx = VideoReceiver::default();
+        let now = Instant::now();
+        for id in 1..=MAX_BUFFERED_FRAMES as u32 {
+            rx.push(split_frame(id, false).remove(0), now);
+        }
+        submit(&mut rx, 13, true, now, false);
+        assert_eq!(rx.drain(now).first().map(|f| f.id), Some(13));
+        rx.reset_decoder();
+        for id in 14..=30 {
+            submit(&mut rx, id, false, now, false);
+            assert!(rx.drain(now).is_empty());
+            assert!(rx.ready.len() <= MAX_BUFFERED_FRAMES);
+        }
+        submit(&mut rx, 31, true, now, false);
+        assert_eq!(rx.drain(now)[0].id, 31);
+        rx.reset_decoder();
+        submit(&mut rx, 33, false, now, false);
+        rx.drain(now + Duration::from_secs(1));
+        assert!(rx.ready.is_empty());
     }
 }

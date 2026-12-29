@@ -9,7 +9,7 @@ use aes_gcm::{
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream::FuturesUnordered, SinkExt, StreamExt};
 use lumadesk_proto::{
     crypto::{derive_v5_pin_key, random_bytes, verify_ed25519_bytes, HostIdentity},
     signaling::{
@@ -233,6 +233,19 @@ impl AssistPinKey {
         Ok(env)
     }
 
+    fn verify_host_signature(
+        env: &AssistSignalEnvelope,
+        raw: &[u8],
+        host_key: &[u8; 32],
+    ) -> Result<()> {
+        let sig: [u8; 64] = STANDARD
+            .decode(&env.sig_b64)?
+            .try_into()
+            .map_err(|_| anyhow!("invalid assist Ed25519 signature length"))?;
+        verify_ed25519_bytes(host_key, raw, &sig)?;
+        Ok(())
+    }
+
     pub fn open(
         &self,
         expected_sender: AssistRole,
@@ -274,11 +287,7 @@ impl AssistPinKey {
         let signal: V5Signal = serde_json::from_slice(&plaintext)?;
         if expected_sender == AssistRole::Host {
             if let V5Signal::SessionAnswer(ref answer) = signal {
-                let sig_vec = STANDARD.decode(&env.sig_b64)?;
-                let sig: [u8; 64] = sig_vec
-                    .try_into()
-                    .map_err(|_| anyhow!("invalid assist Ed25519 signature length"))?;
-                verify_ed25519_bytes(&answer.host_ed25519_pub, &raw, &sig)?;
+                Self::verify_host_signature(env, &raw, &answer.host_ed25519_pub)?;
             }
         }
         Ok(signal)
@@ -441,6 +450,9 @@ impl SingleRoomConnection {
                     for pkt in mqtt311::parse_packets(&raw) {
                         match pkt {
                             mqtt311::MqttPacket::SubAck { packet_id: 1 } => subacked = true,
+                            mqtt311::MqttPacket::SubRejected { packet_id: 1 } => {
+                                anyhow::bail!("远程协助 MQTT 订阅被拒绝或应答无效");
+                            }
                             mqtt311::MqttPacket::Publish { topic, payload }
                                 if topic == *subscribe_topic =>
                             {
@@ -701,7 +713,7 @@ async fn fanout_worker_command(
         let _ = reply.send(Err(anyhow!("no assist MQTT brokers connected")));
         return;
     }
-    let mut rxs = Vec::with_capacity(targets.len());
+    let mut rxs = FuturesUnordered::new();
     for tx in targets {
         let (ok_tx, ok_rx) = oneshot::channel();
         if tx.try_send(make_cmd(ok_tx)).is_ok() {
@@ -713,8 +725,10 @@ async fn fanout_worker_command(
         return;
     }
     let mut last_err = anyhow!("assist MQTT send failed");
-    for rx in rxs {
-        match rx.await {
+    // Every worker already has its own copy. A slow first socket must not
+    // delay an answer that has already been sent on the other broker.
+    while let Some(result) = rxs.next().await {
+        match result {
             Ok(Ok(())) => {
                 let _ = reply.send(Ok(()));
                 return;
@@ -785,12 +799,12 @@ impl MultiRoomConnection {
                                 }
                             }
                         }
-                        Some(MultiWorkerMsg::ConnectFailed(idx, err)) => {
+                        Some(MultiWorkerMsg::ConnectFailed(idx, err))
+                        | Some(MultiWorkerMsg::Disconnected(idx, err)) => {
                             connected[idx] = false;
                             initial_settled[idx] = true;
                             initial_errors[idx] = Some(err);
-                            if ready_tx.is_some()
-                                && initial_settled.iter().all(|s| *s)
+                            if initial_settled.iter().all(|s| *s)
                                 && !connected.iter().any(|c| *c)
                             {
                                 let joined = initial_errors
@@ -803,16 +817,11 @@ impl MultiRoomConnection {
                                     let _ = tx.send(Err(anyhow!(
                                         "assist signaling failed across all brokers: {joined}"
                                     )));
+                                } else {
+                                    let _ = ev_tx.send(Err(anyhow!(
+                                        "all assist signaling brokers disconnected: {joined}"
+                                    ))).await;
                                 }
-                                return;
-                            }
-                        }
-                        Some(MultiWorkerMsg::Disconnected(idx, err)) => {
-                            connected[idx] = false;
-                            if !connected.iter().any(|c| *c) {
-                                let _ = ev_tx
-                                    .send(Err(anyhow!("all assist signaling brokers disconnected: {err}")))
-                                    .await;
                                 return;
                             }
                         }
@@ -830,7 +839,10 @@ impl MultiRoomConnection {
                         }
                         None => return,
                     },
-                    cmd = cmd_rx.recv() => match cmd {
+                    // If the first broker drops while another is handshaking,
+                    // keep new commands in the bounded queue. Replay the offer
+                    // before dequeuing any later controller messages.
+                    cmd = cmd_rx.recv(), if connected.iter().any(|c| *c) => match cmd {
                         Some(MultiClientCmd::SendEnvelope(env, reply)) => {
                             if role == AssistRole::Controller {
                                 if outbound_replay.len() >= 8 {
@@ -1012,13 +1024,13 @@ impl Drop for AbortOnDrop {
 }
 
 pub struct AssistConnection {
+    pub session_id: [u8; 16],
     pub session: Session,
     pub route: MigratingRoute,
     pub negotiated_profile: StreamProfile,
     pub host_ed25519_pub: [u8; 32],
     pub peer_candidates: Candidates,
     pub upgrade_rx: watch::Receiver<Option<DirectPath>>,
-    _upgrade_task: Option<AbortOnDrop>,
 }
 
 fn build_assist_turn_race(
@@ -1050,6 +1062,14 @@ fn build_assist_turn_race(
 /// via PBKDF2-HMAC-SHA256 + AES-256-GCM, executes T0+T1 PunchCoordinator + 900ms TURN
 /// fallback + 15s hot upgrade, and returns an authenticated v5 `Session` + `MigratingRoute`.
 pub async fn connect_assist(config: AssistConnectConfig) -> Result<AssistConnection> {
+    connect_assist_with_policy(config, false).await
+}
+
+/// Direct-only callers must also ignore TURN nodes advertised by the host.
+pub async fn connect_assist_with_policy(
+    config: AssistConnectConfig,
+    require_direct: bool,
+) -> Result<AssistConnection> {
     ensure!(
         valid_device_code(&config.device_code),
         "device code must be 9 digits"
@@ -1122,10 +1142,13 @@ pub async fn connect_assist(config: AssistConnectConfig) -> Result<AssistConnect
     )?;
     room.send_envelope(&offer_env).await?;
 
+    // A second broker may deliver the relay update before the answer. Keep
+    // just one sealed envelope so we can check its signer once we know the host.
+    let mut early_update = None;
     let answer = tokio::time::timeout(config.offer_timeout, async {
         loop {
             let env = room.recv_envelope().await?;
-            let Ok(V5Signal::SessionAnswer(answer)) = pin_key.open(
+            let Ok(signal) = pin_key.open(
                 AssistRole::Host,
                 Some(&session_hex),
                 &env,
@@ -1133,7 +1156,15 @@ pub async fn connect_assist(config: AssistConnectConfig) -> Result<AssistConnect
             ) else {
                 continue;
             };
-            return Ok::<_, anyhow::Error>(answer);
+            match signal {
+                V5Signal::SessionAnswer(answer) if answer.session_id == session_id => {
+                    return Ok::<_, anyhow::Error>(answer);
+                }
+                V5Signal::PunchUpdate(update) if update.relay_for(session_id).is_some() => {
+                    early_update = Some(env);
+                }
+                _ => {}
+            }
         }
     })
     .await
@@ -1155,7 +1186,7 @@ pub async fn connect_assist(config: AssistConnectConfig) -> Result<AssistConnect
         peer_mapping,
     });
     let race = build_assist_turn_race(&advertised_turns, config.local_turn, config.cloudflare_turn);
-    let has_turn = race.custom.is_some() || race.cloudflare.is_some();
+    let has_turn = !require_direct && (race.custom.is_some() || race.cloudflare.is_some());
     let started = tokio::time::Instant::now();
     let choice = if has_turn {
         let direct = coordinator.run(&peer_candidates);
@@ -1172,13 +1203,12 @@ pub async fn connect_assist(config: AssistConnectConfig) -> Result<AssistConnect
             coordinator.run_with_window(&peer_candidates, LONG_PUNCH_WINDOW),
         )
         .await
-        .map_err(|_| anyhow!("直连穿透超时（8s）且未配置 TURN 中继"))?
+        .map_err(|_| anyhow!("直连穿透超时（8s），未启用或未配置 TURN 中继"))?
         .ok_or_else(|| anyhow!("未能建立 P2P 直连且无可用 TURN 中继"))?;
         ConnectionPath::Direct(direct)
     };
 
     let (upgrade_tx, upgrade_rx) = watch::channel(None);
-    let mut upgrade_task = None;
     let mut session = Session::new(
         session_id,
         negotiated_profile.mode,
@@ -1212,8 +1242,11 @@ pub async fn connect_assist(config: AssistConnectConfig) -> Result<AssistConnect
             } else {
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
-                        let env = room.recv_envelope().await?;
-                        let Ok(V5Signal::PunchUpdate(update)) = pin_key.open(
+                        let env = match early_update.take() {
+                            Some(env) => env,
+                            None => room.recv_envelope().await?,
+                        };
+                        let Ok(signal) = pin_key.open(
                             AssistRole::Host,
                             Some(&session_hex),
                             &env,
@@ -1221,10 +1254,20 @@ pub async fn connect_assist(config: AssistConnectConfig) -> Result<AssistConnect
                         ) else {
                             continue;
                         };
-                        if update.session_id == session_id {
-                            if let Some(addr) = update.candidates.relay_v4.first().copied() {
-                                return Ok::<_, anyhow::Error>(addr);
+                        let raw = STANDARD.decode(&env.ct_b64)?;
+                        if AssistPinKey::verify_host_signature(&env, &raw, &host_ed25519_pub).is_err() {
+                            continue;
+                        }
+                        match signal {
+                            V5Signal::PunchUpdate(update) => {
+                                if let Some(addr) = update.relay_for(session_id) {
+                                    return Ok::<_, anyhow::Error>(addr);
+                                }
                             }
+                            V5Signal::SessionClose(close) if close.session_id == session_id => {
+                                anyhow::bail!(close.reason);
+                            }
+                            _ => {}
                         }
                     }
                 })
@@ -1232,11 +1275,16 @@ pub async fn connect_assist(config: AssistConnectConfig) -> Result<AssistConnect
                 .map_err(|_| anyhow!("host TURN relay candidate timed out"))??
             };
 
-            let route = MigratingRoute::new(allocation.attach(remote_relay.into()).await?);
+            let route = MigratingRoute::new(
+                allocation.attach(remote_relay.into()).await.context("远程协助建立 TURN 中继通道失败")?,
+            );
             session.set_route(Route::Relay);
             let upgrade_coord = coordinator.clone();
             let upgrade_cands = peer_candidates.clone();
-            upgrade_task = Some(AbortOnDrop(Some(tokio::spawn(async move {
+            // The receiving session owns the lifetime. HotUpgradeController
+            // watches upgrade_tx.closed() while sleeping, probing and validating.
+            // Dropping the temporary AssistConnection must not cancel this task.
+            tokio::spawn(async move {
                 let _ = HotUpgradeController::new(
                     tokio::time::Instant::now(),
                     Duration::from_millis(6),
@@ -1248,20 +1296,20 @@ pub async fn connect_assist(config: AssistConnectConfig) -> Result<AssistConnect
                     upgrade_tx,
                 )
                 .await;
-            }))));
+            });
             route
         }
     };
     session.set_route(route.current_route());
 
     Ok(AssistConnection {
+        session_id,
         session,
         route,
         negotiated_profile,
         host_ed25519_pub,
         peer_candidates,
         upgrade_rx,
-        _upgrade_task: upgrade_task,
     })
 }
 
@@ -1275,6 +1323,9 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_hdr_async;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
     #[test]
     fn room_id_and_salt_hide_device_code() -> Result<()> {
@@ -1328,44 +1379,150 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_room_connection_fails_over_and_deduplicates_envelopes() {
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::accept_hdr_async;
-        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    async fn fanout_returns_when_any_broker_succeeds_even_if_the_first_is_stalled() {
+        let (slow, mut slow_rx) = mpsc::channel(1);
+        let (fast, mut fast_rx) = mpsc::channel(1);
+        let (reply, result) = oneshot::channel();
+        tokio::spawn(fanout_worker_command(
+            vec![slow, fast],
+            MultiWorkerCmd::SendKeepalive,
+            reply,
+        ));
+        let _held = slow_rx.recv().await.unwrap();
+        let Some(MultiWorkerCmd::SendKeepalive(ack)) = fast_rx.recv().await else {
+            panic!("missing second keepalive");
+        };
+        ack.send(Ok(())).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), result)
+            .await
+            .expect("healthy broker must not wait for stalled broker")
+            .unwrap()
+            .unwrap();
+    }
 
-        async fn serve_assist_mqtt(
-            listener: &TcpListener,
-            expected_sub_topic: &str,
-            pub_topic: &str,
-            deliver: &[AssistSignalEnvelope],
-        ) -> WebSocketStream<TcpStream> {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = accept_hdr_async(stream, |_req: &Request, mut resp: Response| {
-                resp.headers_mut()
-                    .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("mqtt"));
-                Ok(resp)
-            })
+    async fn serve_assist_mqtt(
+        listener: &TcpListener,
+        expected_sub_topic: &str,
+        pub_topic: &str,
+        deliver: &[AssistSignalEnvelope],
+    ) -> WebSocketStream<TcpStream> {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_hdr_async(stream, |_req: &Request, mut resp: Response| {
+            resp.headers_mut()
+                .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("mqtt"));
+            Ok(resp)
+        })
+        .await
+        .unwrap();
+        let _ = ws.next().await; // CONNECT
+        ws.send(Message::Binary(vec![0x20, 2, 0, 0])).await.unwrap();
+        let Some(Ok(Message::Binary(sub))) = ws.next().await else {
+            panic!("expected SUBSCRIBE");
+        };
+        assert!(String::from_utf8_lossy(&sub).contains(expected_sub_topic));
+        ws.send(Message::Binary(vec![0x90, 3, sub[2], sub[3], 0]))
             .await
             .unwrap();
-            let _ = ws.next().await; // CONNECT
-            ws.send(Message::Binary(vec![0x20, 2, 0, 0])).await.unwrap();
-            let Some(Ok(Message::Binary(sub))) = ws.next().await else {
-                panic!("expected SUBSCRIBE");
-            };
-            assert!(String::from_utf8_lossy(&sub).contains(expected_sub_topic));
-            ws.send(Message::Binary(vec![0x90, 3, sub[2], sub[3], 0]))
-                .await
-                .unwrap();
-            for env in deliver {
-                let bytes = serde_json::to_vec(env).unwrap();
-                ws.send(Message::Binary(mqtt311::build_publish(
-                    pub_topic, &bytes, false,
-                )))
-                .await
-                .unwrap();
-            }
-            ws
+        for env in deliver {
+            let bytes = serde_json::to_vec(env).unwrap();
+            ws.send(Message::Binary(mqtt311::build_publish(
+                pub_topic, &bytes, false,
+            )))
+            .await
+            .unwrap();
         }
+        ws
+    }
+
+    #[tokio::test]
+    async fn multi_room_handoff_waits_for_pending_broker_and_replays_offer() {
+        let room = assist_room_id("482910334").unwrap();
+        let (c2h, h2c) = assist_mqtt_topics(&room).unwrap();
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoints = [&first, &second]
+            .map(|listener| format!("ws://{}", listener.local_addr().unwrap()));
+        let (client, mut socket) = tokio::join!(
+            MultiRoomConnection::connect(
+                endpoints.into(),
+                c2h.clone(),
+                h2c.clone(),
+                AssistRole::Controller,
+            ),
+            serve_assist_mqtt(&first, &h2c, &h2c, &[]),
+        );
+        let mut client = client.unwrap();
+        let mut message = AssistSignalEnvelope {
+            v: 2,
+            ts: 1000,
+            seq: 1,
+            sender: "controller".into(),
+            session: "sess1".into(),
+            ct_b64: "offer".into(),
+            sig_b64: String::new(),
+        };
+        client.send_envelope(&message).await.unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(Message::Binary(_)))));
+        drop(socket);
+        // Hold the second WebSocket handshake until the first has gone away.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), client.recv_envelope())
+                .await
+                .is_err(),
+            "room closed while another broker was still handshaking"
+        );
+        message.seq += 1;
+        message.ct_b64 = "update".into();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (result, mut socket) = tokio::join!(
+                client.send_envelope(&message),
+                serve_assist_mqtt(&second, &h2c, &h2c, &[]),
+            );
+            result.unwrap();
+            for expected in ["offer", "update"] {
+                let Some(Ok(Message::Binary(raw))) = socket.next().await else {
+                    panic!("expected PUBLISH");
+                };
+                let (topic, bytes) = mqtt311::extract_publish_payload(&raw).unwrap();
+                assert_eq!(topic, c2h);
+                let delivered: AssistSignalEnvelope = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(delivered.ct_b64, expected);
+            }
+            drop(socket);
+            assert!(client.recv_envelope().await.is_err());
+        })
+        .await
+        .expect("handoff or final disconnect stalled");
+    }
+
+    #[tokio::test]
+    async fn multi_room_reports_disconnect_if_the_pending_broker_also_fails() {
+        let room = assist_room_id("482910334").unwrap();
+        let (c2h, h2c) = assist_mqtt_topics(&room).unwrap();
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoints = [&first, &second]
+            .map(|listener| format!("ws://{}", listener.local_addr().unwrap()));
+        let (client, socket, pending) = tokio::join!(
+            MultiRoomConnection::connect(endpoints.into(), c2h, h2c.clone(), AssistRole::Controller),
+            serve_assist_mqtt(&first, &h2c, &h2c, &[]),
+            second.accept(),
+        );
+        let mut client = client.unwrap();
+        drop(socket);
+        assert!(tokio::time::timeout(Duration::from_millis(150), client.recv_envelope())
+            .await
+            .is_err());
+        drop(pending.unwrap());
+        let error = tokio::time::timeout(Duration::from_secs(3), client.recv_envelope())
+            .await
+            .expect("no failure reported after the last broker closed")
+            .unwrap_err();
+        assert!(error.to_string().contains("all assist signaling brokers disconnected"));
+    }
+
+    #[tokio::test]
+    async fn multi_room_connection_fails_over_and_deduplicates_envelopes() {
 
         let room = assist_room_id("482910334").unwrap();
         let (c2h, h2c) = assist_mqtt_topics(&room).unwrap();

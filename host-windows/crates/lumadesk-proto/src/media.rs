@@ -360,6 +360,46 @@ impl AudioPacket {
     }
 }
 
+/// v5 upper bound for the complete compressed shape, before fragmentation.
+pub const MAX_CURSOR_PACKET: usize = 96 * 1024;
+/// Largest RGBA bitmap emitted by the Windows capture pipeline.
+pub const MAX_CURSOR_RGBA: usize = 512 * 1024 * 4;
+
+/// Decode one complete native raw DEFLATE or legacy zlib bitmap, within the
+/// renderer's byte budget. Check the dimensions before allocating on 32-bit
+/// clients as well as on desktop. Extra compressed or decoded bytes are invalid.
+pub fn decode_cursor_rgba(
+    id: u32,
+    width: u16,
+    height: u16,
+    compressed: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    let expected = u64::from(width) * u64::from(height) * 4;
+    anyhow::ensure!(
+        id != 0
+            && expected > 0
+            && expected <= max_bytes.min(MAX_CURSOR_RGBA) as u64
+            && (1..=MAX_CURSOR_PACKET).contains(&compressed.len()),
+        "invalid cursor shape"
+    );
+    let mut rgba = vec![0u8; expected as usize + 1];
+    for wrapped in [false, true] {
+        let mut decoder = Decompress::new(wrapped);
+        let result = decoder.decompress(compressed, &mut rgba, FlushDecompress::Finish);
+        if matches!(result, Ok(Status::StreamEnd))
+            && decoder.total_in() == compressed.len() as u64
+            && decoder.total_out() == expected
+        {
+            rgba.truncate(expected as usize);
+            return Ok(rgba);
+        }
+    }
+    Err(anyhow!("invalid or incomplete cursor bitmap"))
+}
+
 /// 12-byte ultra-low-latency hardware cursor position update (`channel 0x13`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorPosPacket {

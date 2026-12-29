@@ -26,6 +26,7 @@ const TOKEN: &str = "isolated-remembered-device";
 #[derive(Clone, Copy)]
 enum HostBehavior {
     Current(Option<Interruption>),
+    IncompleteTail,
     Legacy { yuv444: bool },
 }
 
@@ -69,7 +70,7 @@ fn serve(
 ) -> Result<SocketAddr> {
     let first_failure = match behavior {
         HostBehavior::Current(interruption) => interruption,
-        HostBehavior::Legacy { .. } => None,
+        HostBehavior::Legacy { .. } | HostBehavior::IncompleteTail => None,
     };
     let mut buffer = [0u8; 4096];
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -147,6 +148,7 @@ fn serve(
         outgoing: HashMap::new(),
     };
     let mut authenticated = false;
+    let mut sent_partial = false;
     while Instant::now() < deadline {
         session.flush()?;
         let Some((n, from)) = receive(socket, &mut buffer)? else {
@@ -165,11 +167,29 @@ fn serve(
         match header.channel {
             UdpChannel::SessionClose if payload == SESSION_CLOSE_REQUEST => {
                 ensure!(
-                    matches!(behavior, HostBehavior::Current(_)),
+                    !matches!(behavior, HostBehavior::Legacy { .. }),
                     "legacy host got a new close request"
                 );
                 session.send(UdpChannel::SessionClose, &SESSION_CLOSE_CONFIRMED)?;
                 return Ok(peer);
+            }
+            UdpChannel::KeyframeReq if authenticated && matches!(behavior, HostBehavior::IncompleteTail) => {
+                // Only the ordinary startup request gets a complete picture and
+                // a truncated update. Wait for an explicit retry to send frame 3.
+                let frame_id = if sent_partial { 3 } else { 1 };
+                for shard in packetize_video_frame(
+                    frame_id, 0, VideoCodecId::H264, true, 0, &[frame_id as u8; 1400], false, 0.0,
+                )? {
+                    session.send(UdpChannel::Video, &shard.encode())?;
+                }
+                if !sent_partial {
+                    let partial = packetize_video_frame(
+                        2, 0, VideoCodecId::H264, false, 0, &[2; 1400], false, 0.0,
+                    )?;
+                    assert_eq!(partial.len(), 2);
+                    session.send(UdpChannel::Video, &partial[0].encode())?;
+                    sent_partial = true;
+                }
             }
             UdpChannel::Input if id == 2 => {
                 bail!("a pointer from the previous connection reached the new session")
@@ -242,7 +262,7 @@ fn serve(
                             };
                             session.queue(ControlMsgType::StreamStarted, &format)?;
                             session.flush()?;
-                            if format.yuv444 {
+                            if format.yuv444 || matches!(behavior, HostBehavior::IncompleteTail) {
                                 continue;
                             }
                             for shard in packetize_video_frame(
@@ -373,8 +393,124 @@ fn lost_link_reauthenticates_and_receives_a_fresh_frame() -> Result<()> {
 }
 
 #[test]
+fn repeated_link_recovery_and_confirmed_close_release_loopback_sockets() -> Result<()> {
+    fn expect_frame(viewer: &mut RecoverableStream, id: u32) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            for event in viewer.poll()? {
+                if let StreamEvent::Frame(frame) = event {
+                    assert!(frame.keyframe);
+                    assert_eq!(frame.data, vec![id as u8; 1400]);
+                    return Ok(());
+                }
+            }
+        }
+        bail!("missing frame for loopback session {id}")
+    }
+
+    let host = UdpSocket::bind("127.0.0.1:0")?;
+    host.set_read_timeout(Some(Duration::from_millis(8)))?;
+    let endpoint = host.local_addr()?;
+    let key = HostIdentity::generate();
+    let fingerprint = key.fingerprint();
+    let identity = ConnectionIdentity {
+        client_id: "viewer",
+        client_name: "isolated",
+        platform: "windows",
+        host_fingerprint: &fingerprint,
+        pinned_host_identity: Some(key.public_bytes()),
+    };
+    for id in (1..=7).step_by(2) {
+        let peers = thread::scope(|scope| -> Result<_> {
+            let server = scope.spawn(|| -> Result<_> {
+                let lost = serve(
+                    &host,
+                    &key,
+                    id,
+                    HostBehavior::Current(Some(Interruption::Link)),
+                )?;
+                let closed = serve(&host, &key, id + 1, HostBehavior::Current(None))?;
+                Ok([lost, closed])
+            });
+            let credential = if id == 1 {
+                Credential::Pin("246810")
+            } else {
+                Credential::Token(TOKEN)
+            };
+            let mut client = StreamClient::connect(endpoint, identity, credential, || false)?;
+            client.start(640, 360, 30)?;
+            let mut viewer = RecoverableStream::new(
+                client,
+                &endpoint.to_string(),
+                identity,
+                None,
+                None,
+                (640, 360, 30),
+            );
+            expect_frame(&mut viewer, id)?;
+            // Inject only the I/O failure. The silence deadline is exercised
+            // separately; all connections, frames and receipts use real UDP.
+            viewer.input_call(|_| Err(io::Error::from(io::ErrorKind::ConnectionReset).into()))?;
+            assert!(matches!(
+                viewer.poll()?.as_slice(),
+                [StreamEvent::Recovering(_)]
+            ));
+            assert_eq!(viewer.interrupted, Some(Interruption::Link));
+            viewer.recover(|| false, |_| {})?;
+            assert!(viewer.interrupted.is_none() && viewer.remembered.is_none());
+            expect_frame(&mut viewer, id + 1)?;
+            assert_eq!(viewer.close()?, CloseOutcome::Confirmed);
+            server.join().expect("loopback host panicked")
+        })?;
+        // Probe one at a time because the OS may reuse the previous port.
+        for peer in peers {
+            assert!(peer.ip().is_loopback());
+            drop(UdpSocket::bind(peer).context("viewer port still in use after close")?);
+        }
+    }
+    drop(host);
+    drop(UdpSocket::bind(endpoint).context("fixture port still in use after shutdown")?);
+    Ok(())
+}
+
+#[test]
 fn no_first_frame_closes_old_session_before_reauthenticating() -> Result<()> {
     exercise(Interruption::Startup)
+}
+
+#[test]
+fn truncated_last_frame_recovers_on_the_same_stream_during_silence() -> Result<()> {
+    let host = UdpSocket::bind("127.0.0.1:0")?;
+    host.set_read_timeout(Some(Duration::from_millis(8)))?;
+    let endpoint = host.local_addr()?;
+    let key = HostIdentity::generate();
+    let public = key.public_bytes();
+    let fingerprint = key.fingerprint();
+    let server = thread::spawn(move || serve(&host, &key, 1, HostBehavior::IncompleteTail));
+    let identity = ConnectionIdentity {
+        client_id: "viewer",
+        client_name: "isolated",
+        platform: "windows",
+        host_fingerprint: &fingerprint,
+        pinned_host_identity: Some(public),
+    };
+    let mut client = StreamClient::connect(endpoint, identity, Credential::Pin("246810"), || false)?;
+    client.start(640, 360, 30)?;
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while received.len() < 2 && Instant::now() < deadline {
+        for event in client.poll()? {
+            if let StreamEvent::Frame(frame) = event {
+                assert!(frame.keyframe);
+                assert_eq!(frame.data, vec![frame.id as u8; 1400]);
+                received.push(frame.id);
+            }
+        }
+    }
+    assert_eq!(client.close()?, CloseOutcome::Confirmed);
+    server.join().expect("partial-frame fixture panicked")?;
+    assert_eq!(received, [1, 3]);
+    Ok(())
 }
 
 #[test]

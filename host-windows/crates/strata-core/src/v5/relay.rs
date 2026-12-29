@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use lumadesk_proto::{media::UdpChannel, turn::*};
 use rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,10 @@ pub const RELAY_QUEUE: usize = 1024;
 const CHANNEL: u16 = 0x4000;
 const LIFETIME: u32 = 600;
 const PROBE_COUNT: usize = 20;
+// Once a measured candidate passes the loss check, allow nearby competitors
+// to finish. A black-holed TCP/TLS handshake must not impose its entire timeout.
+const SELECTION_GRACE: Duration = Duration::from_millis(120);
+const RELEASE_BUDGET: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TurnProtocol {
@@ -296,12 +301,40 @@ impl Credentials {
 }
 
 pub struct RelayAllocation {
-    wire: Wire,
-    auth: Credentials,
+    pending: PendingAllocation,
     budget: Duration,
     lifetime_secs: u32,
     pub relayed_addr: SocketAddr,
     pub measurement: TurnMeasurement,
+}
+
+// Cancellation can happen during measurement, selection or attachment.
+// Keep the guard armed until an explicit release or the live relay writer
+// takes ownership of the connection and its refresh cycle.
+struct PendingAllocation(Option<(Wire, Credentials)>);
+
+impl PendingAllocation {
+    fn parts(&mut self) -> &mut (Wire, Credentials) {
+        self.0.as_mut().expect("TURN allocation still pending")
+    }
+}
+
+impl Drop for PendingAllocation {
+    fn drop(&mut self) {
+        if let Some((wire, auth)) = self.0.take() {
+            release_unused(wire, auth);
+        }
+    }
+}
+
+fn release_unused(mut wire: Wire, auth: Credentials) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        let packet = build_refresh_request(&new_tx_id(), 0, &auth.context());
+        let _ = timeout(RELEASE_BUDGET, wire.tx.send(&packet)).await;
+    });
 }
 
 impl RelayAllocation {
@@ -369,17 +402,11 @@ impl RelayAllocation {
             lifetime_secs > 0,
             "TURN returned a zero allocation lifetime"
         );
-        let measurement = match measure(&mut wire, &auth, protocol, budget).await {
-            Ok(measured) => measured,
-            Err(error) => {
-                let release = build_refresh_request(&new_tx_id(), 0, &auth.context());
-                let _ = timeout(budget, wire.tx.send(&release)).await;
-                return Err(error);
-            }
-        };
+        let mut pending = PendingAllocation(Some((wire, auth)));
+        let (wire, auth) = pending.parts();
+        let measurement = measure(wire, auth, protocol, budget).await?;
         Ok(Self {
-            wire,
-            auth,
+            pending,
             budget,
             relayed_addr,
             lifetime_secs,
@@ -389,17 +416,21 @@ impl RelayAllocation {
 
     pub async fn release(mut self) -> Result<()> {
         let tx = new_tx_id();
-        let packet = build_refresh_request(&tx, 0, &self.auth.context());
-        timeout(self.budget, self.wire.tx.send(&packet)).await?
+        let (wire, auth) = self.pending.parts();
+        let packet = build_refresh_request(&tx, 0, &auth.context());
+        timeout(self.budget, wire.tx.send(&packet)).await??;
+        self.pending.0.take();
+        Ok(())
     }
 
     async fn attach_request(&mut self, request: Maintenance, peer: SocketAddr) -> Result<TurnMessage> {
+        let (wire, auth) = self.pending.parts();
         for attempt in 0..2 {
             let id = new_tx_id();
-            let packet = request.request(&id, peer, &self.auth);
-            match self.wire.transact(id, packet, Some(self.auth.key), self.budget).await? {
+            let packet = request.request(&id, peer, auth);
+            match wire.transact(id, packet, Some(auth.key), self.budget).await? {
                 TurnMessage::ErrorResponse { code: 438, nonce: Some(nonce), .. } if attempt == 0 => {
-                    self.auth.nonce = nonce;
+                    auth.nonce = nonce;
                 }
                 response => return Ok(response),
             }
@@ -426,6 +457,7 @@ impl RelayAllocation {
         let channel_bind_disabled = Arc::new(AtomicBool::new(disabled));
         let (outgoing, from_session) = mpsc::channel(RELAY_QUEUE);
         let (to_session, incoming) = mpsc::channel(RELAY_QUEUE);
+        let protocol = self.measurement.protocol;
         tokio::spawn(self.drive(
             peer,
             from_session,
@@ -435,6 +467,7 @@ impl RelayAllocation {
         ));
         Ok(RelayPath {
             remote_addr: peer,
+            protocol,
             outgoing,
             incoming,
             channel_bind_disabled,
@@ -442,19 +475,19 @@ impl RelayAllocation {
     }
 
     async fn drive(
-        self,
+        mut self,
         peer: SocketAddr,
         mut from_session: mpsc::Receiver<Vec<u8>>,
         to_session: mpsc::Sender<Vec<u8>>,
         bound: bool,
         disabled: Arc<AtomicBool>,
     ) {
-        let Wire { mut rx, tx } = self.wire;
+        let (Wire { mut rx, tx }, mut auth) =
+            self.pending.0.take().expect("attached TURN allocation");
         let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(16);
         let budget = self.budget;
         let writer = tokio::spawn(async move {
             let mut tx = tx;
-            let mut auth = self.auth;
             let mut maintenance = interval_at(
                 Instant::now()
                     + Duration::from_secs(u64::from(self.lifetime_secs / 2).clamp(1, 150)),
@@ -680,20 +713,31 @@ impl TurnTransportRace {
             .flatten()
             .filter(|node| node.valid())
         {
-            let mut usable = Vec::new();
-            for allocation in self.node(node).await.into_iter().flatten() {
-                if allocation.measurement.loss_pct() < 5.0 {
-                    usable.push(allocation);
-                } else {
-                    let _ = allocation.release().await;
+            let mut probes: FuturesUnordered<_> = PROTOCOLS.into_iter()
+                .map(|protocol| RelayAllocation::allocate(node, protocol, self.transaction_timeout))
+                .collect();
+            let mut best: Option<RelayAllocation> = None;
+            let mut cutoff = None;
+            loop {
+                let next = match cutoff {
+                    Some(deadline) => timeout_at(deadline, probes.next()).await.ok().flatten(),
+                    None => probes.next().await,
+                };
+                let Some(result) = next else { break };
+                let Ok(candidate) = result else { continue };
+                if candidate.measurement.loss_pct() >= 5.0
+                    || best.as_ref().is_some_and(|selected| {
+                        selected.measurement.rtt <= candidate.measurement.rtt
+                    })
+                {
+                    continue;
                 }
+                cutoff.get_or_insert_with(|| {
+                    Instant::now() + SELECTION_GRACE.min(self.transaction_timeout)
+                });
+                best = Some(candidate);
             }
-            usable.sort_unstable_by_key(|relay| relay.measurement.rtt);
-            if !usable.is_empty() {
-                let selected = usable.remove(0);
-                for allocation in usable {
-                    let _ = allocation.release().await;
-                }
+            if let Some(selected) = best {
                 return Ok(selected);
             }
         }
@@ -722,6 +766,7 @@ impl TurnTransportRace {
 
 pub struct RelayPath {
     pub remote_addr: SocketAddr,
+    protocol: TurnProtocol,
     outgoing: mpsc::Sender<Vec<u8>>,
     incoming: mpsc::Receiver<Vec<u8>>,
     channel_bind_disabled: Arc<AtomicBool>,
@@ -829,6 +874,13 @@ impl MigratingRoute {
 
     pub fn direct_path(&self) -> Option<&DirectPath> {
         self.direct.as_ref()
+    }
+
+    pub fn active_relay_protocol(&self) -> Option<TurnProtocol> {
+        if self.direct.is_some() {
+            return None;
+        }
+        self.relay.as_ref().map(|path| path.protocol)
     }
 
     pub fn current_route(&self) -> Route {
@@ -958,6 +1010,26 @@ impl MigratingRoute {
             }
         }
     }
+}
+
+/// Consume the single validated path, or retire a closed watch. A closed
+/// receiver stays ready forever and must not be polled on every media tick.
+pub async fn next_upgrade(
+    rx: &mut Option<watch::Receiver<Option<DirectPath>>>,
+) -> Option<DirectPath> {
+    let Some(active) = rx.as_mut() else {
+        return std::future::pending().await;
+    };
+    let path = loop {
+        if active.changed().await.is_err() {
+            break None;
+        }
+        if let Some(path) = active.borrow_and_update().clone() {
+            break Some(path);
+        }
+    };
+    *rx = None;
+    path
 }
 
 /// Runs at absolute 15-second intervals while a relay remains active.

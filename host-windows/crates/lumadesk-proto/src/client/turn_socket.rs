@@ -163,6 +163,22 @@ impl FramedTurnStream {
         Ok(())
     }
 
+    // The owner intentionally sends duplicate close receipts. Closing a TCP
+    // socket with unread bytes can reset it before the relay sees our release.
+    // We already have a confirmed outcome. Discard only a short tail, even if
+    // another sender keeps producing data. Each read uses the normal poll timeout.
+    pub(super) fn drain_on_close(&mut self) {
+        let until = Instant::now() + POLL_WAIT * 2;
+        let mut tail = [0; 4096];
+        for _ in 0..4 {
+            if Instant::now() >= until
+                || matches!(self.connection.read(&mut tail), Ok(0) | Err(_))
+            {
+                break;
+            }
+        }
+    }
+
     fn recv(&mut self, buffer: &mut [u8]) -> Result<Option<usize>> {
         if let Some(length) = self.extract(buffer)? {
             return Ok(Some(length));
@@ -218,6 +234,18 @@ mod tests {
 
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn close_drain_stops_at_eof_timeout_or_a_bounded_burst() {
+        // Chunks panics on an unexpected extra read.
+        for tail in [
+            VecDeque::from([Ok(vec![1]), Ok(vec![])]),
+            VecDeque::from([Ok(vec![1]), Err(io::ErrorKind::TimedOut.into())]),
+            VecDeque::from([Ok(vec![1]), Ok(vec![2]), Ok(vec![3]), Ok(vec![4])]),
+        ] {
+            FramedTurnStream::new(Chunks(tail)).drain_on_close();
         }
     }
 

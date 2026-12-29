@@ -97,6 +97,15 @@ pub struct PunchUpdate {
     pub candidates: Candidates,
 }
 
+impl PunchUpdate {
+    pub fn relay_for(&self, session_id: [u8; 16]) -> Option<SocketAddrV4> {
+        if self.session_id != session_id {
+            return None;
+        }
+        self.candidates.relay_v4.first().copied()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionClose {
     pub session_id: [u8; 16],
@@ -110,6 +119,40 @@ pub enum V5Signal {
     SessionAnswer(SessionAnswer),
     PunchUpdate(PunchUpdate),
     SessionClose(SessionClose),
+}
+
+/// Per-offer state for signals already opened with the expected group context.
+/// Independent brokers can deliver a relay update before the signed answer.
+/// Keep one address, never change the answer covered by the host signature.
+pub struct GroupAnswerInbox {
+    session_id: [u8; 16],
+    relay: Option<SocketAddrV4>,
+}
+
+impl GroupAnswerInbox {
+    pub fn new(session_id: [u8; 16]) -> Self {
+        Self { session_id, relay: None }
+    }
+
+    pub fn receive(&mut self, signal: V5Signal) -> Result<Option<SessionAnswer>> {
+        match signal {
+            V5Signal::SessionAnswer(answer) if answer.session_id == self.session_id => {
+                return Ok(Some(answer));
+            }
+            V5Signal::SessionClose(close) if close.session_id == self.session_id => {
+                anyhow::bail!(close.reason);
+            }
+            V5Signal::PunchUpdate(update) => {
+                self.relay = update.relay_for(self.session_id).or(self.relay);
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    pub fn peer_relay(&self, answer: &SessionAnswer) -> Option<SocketAddrV4> {
+        answer.candidates.relay_v4.first().copied().or(self.relay)
+    }
 }
 
 pub struct PendingOffer {

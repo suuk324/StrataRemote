@@ -102,15 +102,19 @@ struct StreamSurfaceView: UIViewRepresentable {
     var onThreeFingerSwipeDown: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(session: session, pipManager: pipManager)
+        Coordinator(bridge: bridge)
     }
 
     func makeUIView(context: Context) -> StreamMTKContainerView {
+        // SwiftUI can construct a replacement before dismantling the old view.
+        // Retire its callbacks before the new container installs its own.
+        bridge.container?.teardown()
         let container = StreamMTKContainerView(session: session, pipManager: pipManager)
         bridge.container = container
         pipManager.attach(to: container)
-        container.onZoomChanged = { z in
+        container.onZoomChanged = { [weak container] z in
             DispatchQueue.main.async {
+                guard let container, self.bridge.container === container else { return }
                 if abs(self.zoomScale - z) > 0.005 {
                     self.zoomScale = z
                 }
@@ -120,7 +124,7 @@ struct StreamSurfaceView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: StreamMTKContainerView, context: Context) {
-        bridge.container = uiView
+        guard bridge.container === uiView else { return }
         uiView.updateConfiguration(
             controlMode: controlMode,
             viewOnly: viewOnly,
@@ -142,16 +146,16 @@ struct StreamSurfaceView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: StreamMTKContainerView, coordinator: Coordinator) {
-        uiView.releaseAllActiveInputs()
+        if coordinator.bridge.container === uiView {
+            coordinator.bridge.container = nil
+        }
         uiView.teardown()
     }
 
     final class Coordinator {
-        let session: LumaStreamSession
-        let pipManager: LumaPictureInPictureManager
-        init(session: LumaStreamSession, pipManager: LumaPictureInPictureManager) {
-            self.session = session
-            self.pipManager = pipManager
+        let bridge: StreamSurfaceBridge
+        init(bridge: StreamSurfaceBridge) {
+            self.bridge = bridge
         }
     }
 }
@@ -167,6 +171,7 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
     let renderer: MetalVideoRenderer?
     private weak var session: LumaStreamSession?
     private weak var pipManager: LumaPictureInPictureManager?
+    private let surface = VideoSurfaceLease()
 
     var onZoomChanged: ((CGFloat) -> Void)?
     var onThreeFingerSwipeUp: (() -> Void)?
@@ -281,21 +286,31 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
     }
 
     private func bindSessionCallbacks(_ session: LumaStreamSession) {
-        session.onVideoRecovery = { [weak self] in self?.renderer?.awaitNextVideoPresentation() }
+        let surface = self.surface
+        session.onVideoRecovery = { [weak self] in
+            guard surface.isCurrent else { return }
+            self?.renderer?.awaitNextVideoPresentation()
+        }
+        session.setVideoSurfaceAttached(true)
         renderer?.onFirstPresentedFrame = { [weak session] generation, presentedTime in
-            session?.recordFirstPresentation(generation: generation, at: presentedTime)
+            guard surface.isCurrent else { return }
+            session?.recordFirstPresentation(generation: generation, at: presentedTime, surface: surface)
         }
         session.videoDecoder.onDecodedFrame = { [weak self, weak session] pb, decodeMs, fullRange, hdr10, generation in
+            guard surface.isCurrent else { return }
             self?.renderer?.enqueue(pb, isFullRange: fullRange, isHdr10: hdr10, connectionGeneration: generation)
             session?.recordDecodeLatency(decodeMs)
         }
         session.videoDecoder.onSampleBuffer = { [weak self] sampleBuffer, isIdr in
+            guard surface.isCurrent else { return }
             self?.pipManager?.enqueueSampleBuffer(sampleBuffer, isIdr: isIdr)
         }
         session.videoDecoder.onYuv444Fallback = { [weak session] in
+            guard surface.isCurrent else { return }
             session?.handleDecoderYuv444Fallback()
         }
         pipManager?.onRequestKeyframe = { [weak session] in
+            guard surface.isCurrent else { return }
             session?.requestKeyframe()
         }
         session.onCursorShape = { [weak self] shapeId, w, h, hx, hy, rgba in
@@ -561,17 +576,26 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
     }
 
     func teardown() {
-        clearPendingRelativeMouse()
-        longPressTimer?.cancel()
-        longPressTimer = nil
+        guard surface.invalidate() else { return }
+        releaseAllActiveInputs()
+        session?.setVideoSurfaceAttached(false)
+        isUserInteractionEnabled = false
+        viewOnly = true
         mtkView.isPaused = true
+        renderer?.stopDisplaying()
         session?.videoDecoder.onDecodedFrame = nil
         session?.videoDecoder.onSampleBuffer = nil
+        session?.videoDecoder.onYuv444Fallback = nil
         session?.onVideoRecovery = nil
         session?.onCursorShape = nil
         session?.onCursorPos = nil
         session?.onStreamNativeSize = nil
         pipManager?.onRequestKeyframe = nil
+        onZoomChanged = nil
+        onThreeFingerSwipeUp = nil
+        onThreeFingerSwipeDown = nil
+        session = nil
+        pipManager = nil
     }
 
     /// Reliably releases active inputs over ARQ. Palm rejection can keep the pen active.

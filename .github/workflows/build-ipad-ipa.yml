@@ -25,8 +25,10 @@ jobs:
           xcrun lipo client-ipad/Libs/iphoneos/libstrata_core_ffi.a -verify_arch arm64
           xcrun lipo client-ipad/Libs/iphonesimulator/libstrata_core_ffi.a -verify_arch arm64 x86_64
 
-      - name: Test the iOS archive build script
-        run: sh client-ipad/Scripts/test-build-strata-core-ios.sh
+      - name: Test the iOS archive build and IPA validation
+        run: |
+          sh client-ipad/Scripts/test-build-strata-core-ios.sh
+          python3 client-ipad/Scripts/test_verify_ipa.py
 
       - name: Gate 1 — Verify the Swift and Rust protocol and Swift client tests
         run: |
@@ -94,9 +96,12 @@ jobs:
       - name: Gate 6 — Verify the IPA, build manifest and SideStore source
         working-directory: client-ipad
         run: |
-          mkdir -p build/ipa/Payload
-          cp -r "$APP_DIR" build/ipa/Payload/
-          (cd build/ipa && zip -r -y ../Strata.ipa Payload)
+          # zip updates an existing archive in place, retaining old entries.
+          stage=$(mktemp -d "$PWD/build/ipa.XXXXXXXX")
+          mkdir "$stage/Payload"
+          cp -R "$APP_DIR" "$stage/Payload/Strata.app"
+          (cd "$stage" && zip -r -y Strata.ipa Payload)
+          mv "$stage/Strata.ipa" build/Strata.ipa
 
           unzip -tq build/Strata.ipa
           unzip -Z1 build/Strata.ipa > build/ipa-contents.txt
@@ -145,7 +150,7 @@ jobs:
           }
           Path("build/ios-build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
-          python3 -m json.tool build/source.json > /dev/null
+          python3 Scripts/verify_ipa.py "$APP_DIR" build "$GITHUB_REPOSITORY"
           cat build/ios-build-manifest.json
 
       - name: Upload Strata IPA, manifest & SideStore source.json

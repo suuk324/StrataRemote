@@ -2,6 +2,25 @@ import XCTest
 @testable import LumaDeskProtocol
 
 final class InputReleaseTests: XCTestCase {
+    func testReliableMultilinePreviewFitsHostInputLimit() {
+        let enterDown = InputEvent.keyEvent(vk: 0, scancode: 0x1C, down: true, extended: false)
+        let enterUp = InputEvent.keyEvent(vk: 0, scancode: 0x1C, down: false, extended: false)
+        var events: [InputEvent] = []
+        for line in 1...23 {
+            if line > 1 { events.append(contentsOf: [enterDown, enterUp]) }
+            events.append(.unicodeText(text: "第\(line)行"))
+        }
+        let batches = reliableInputBatches(events)
+        XCTAssertEqual(batches.map(\.count), [64, 3])
+        XCTAssertEqual(Array(batches.joined()), events)
+
+        let boundary = Array(repeating: InputEvent.unicodeText(text: "行"), count: 63) + [enterDown, enterUp]
+        let paired = reliableInputBatches(boundary)
+        XCTAssertEqual(paired.map(\.count), [63, 2])
+        XCTAssertEqual(Array(paired.joined()), boundary)
+        XCTAssertTrue(reliableInputBatches([]).isEmpty)
+    }
+
     func testWhileViewingOnlyReleaseEventsCanPass() {
         let mouseUp = InputEvent.mouseButton(button: 1, down: false)
         let keyUp = InputEvent.keyEvent(vk: 0, scancode: 0x1D, down: false, extended: false)

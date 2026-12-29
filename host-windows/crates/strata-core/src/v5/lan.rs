@@ -45,12 +45,46 @@ pub fn open_group_signal(
 }
 
 pub async fn resolve_manual(endpoint: &str) -> Result<Vec<SocketAddr>> {
-    let addresses: Vec<_> = tokio::net::lookup_host(endpoint).await?.collect();
+    let endpoint = endpoint.trim();
+    ensure!(!endpoint.is_empty(), "请输入目标地址");
+    let bare = endpoint
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(endpoint);
+    let addresses: Vec<_> = if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        vec![SocketAddr::new(ip, LAN_PORT)]
+    } else if endpoint.contains(':') {
+        tokio::net::lookup_host(endpoint).await?.collect()
+    } else {
+        tokio::net::lookup_host((endpoint, LAN_PORT)).await?.collect()
+    };
     ensure!(
         !addresses.is_empty() && addresses.iter().all(|addr| addr.port() != 0),
         "invalid direct endpoint"
     );
     Ok(addresses)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn manual_endpoint_defaults_to_lan_port_and_preserves_explicit_ports() -> Result<()> {
+        for (input, expected) in [
+            (" 127.0.0.1 ", "127.0.0.1:47990"),
+            ("127.0.0.1:5000", "127.0.0.1:5000"),
+            ("::1", "[::1]:47990"),
+            ("[::1]", "[::1]:47990"),
+            ("[::1]:5000", "[::1]:5000"),
+        ] {
+            assert_eq!(resolve_manual(input).await?, vec![expected.parse::<SocketAddr>()?]);
+        }
+        assert!(resolve_manual("localhost").await?.iter().all(|a| a.port() == LAN_PORT));
+        assert!(resolve_manual("127.0.0.1:0").await.is_err());
+        assert!(resolve_manual("").await.is_err());
+        Ok(())
+    }
 }
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hmac::{Hmac, Mac};

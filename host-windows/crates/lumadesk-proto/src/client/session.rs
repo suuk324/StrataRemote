@@ -112,6 +112,14 @@ impl DatagramPath {
 }
 
 impl StreamClient {
+    #[cfg(test)]
+    pub(crate) fn relay_refresh_at(&self) -> Option<Instant> {
+        match &self.path {
+            DatagramPath::Relay(relay) => Some(relay.next_refresh()),
+            DatagramPath::Direct(_) => None,
+        }
+    }
+
     pub fn connect(
         addr: SocketAddr,
         identity: ConnectionIdentity<'_>,
@@ -638,12 +646,17 @@ impl StreamClient {
                     self.transport.receive(&self.buffer[..len])?
                 {
                     if confirmed && Instant::now() < deadline {
-                        if payload == SESSION_CLOSE_CONFIRMED {
-                            return Ok(CloseOutcome::Confirmed);
+                        let outcome = if payload == SESSION_CLOSE_CONFIRMED {
+                            CloseOutcome::Confirmed
+                        } else if payload == SESSION_CLOSE_AUDIO_RESTORE_FAILED {
+                            CloseOutcome::AudioRestoreFailed
+                        } else {
+                            continue;
+                        };
+                        if let DatagramPath::Relay(relay) = self.path {
+                            relay.finish();
                         }
-                        if payload == SESSION_CLOSE_AUDIO_RESTORE_FAILED {
-                            return Ok(CloseOutcome::AudioRestoreFailed);
-                        }
+                        return Ok(outcome);
                     }
                 }
             }

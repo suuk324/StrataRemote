@@ -838,6 +838,23 @@ enum InputEvent: Hashable {
     }
 }
 
+/// The Windows host accepts at most 64 events per reliable JSON input message.
+/// Keep immediate key-down/key-up pairs together at a batch boundary.
+func reliableInputBatches(_ events: [InputEvent]) -> [ArraySlice<InputEvent>] {
+    var batches: [ArraySlice<InputEvent>] = []
+    var start = 0
+    while start < events.count {
+        var end = min(start + 64, events.count)
+        if end < events.count, !events[end - 1].isRelease,
+           events[end - 1].trackedRelease == events[end] {
+            end -= 1
+        }
+        batches.append(events[start..<end])
+        start = end
+    }
+    return batches
+}
+
 /// Splits Unicode text into valid UTF-8 wire events without splitting a scalar.
 func inputTextChunks(_ text: String) -> [String] {
     let bytes = text.utf8

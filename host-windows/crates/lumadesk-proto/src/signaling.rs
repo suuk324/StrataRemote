@@ -297,6 +297,7 @@ pub mod mqtt311 {
     pub enum MqttPacket {
         Publish { topic: String, payload: Vec<u8> },
         SubAck { packet_id: u16 },
+        SubRejected { packet_id: u16 },
         PingResp,
         Other(u8),
     }
@@ -356,7 +357,13 @@ pub mod mqtt311 {
                 0x90 => {
                     if body.len() >= 2 {
                         let packet_id = u16::from_be_bytes([body[0], body[1]]);
-                        packets.push(MqttPacket::SubAck { packet_id });
+                        // build_subscribe sends one filter per packet. The
+                        // return code is mandatory and 0x80 means rejection.
+                        packets.push(if body.len() == 3 && body[2] <= 2 {
+                            MqttPacket::SubAck { packet_id }
+                        } else {
+                            MqttPacket::SubRejected { packet_id }
+                        });
                     }
                 }
                 0xD0 => packets.push(MqttPacket::PingResp),
@@ -377,6 +384,16 @@ pub mod mqtt311 {
 #[cfg(test)]
 mod mqtt_framing_tests {
     use super::mqtt311::{self, MqttPacket};
+
+    #[test]
+    fn missing_or_failed_subscription_is_not_a_successful_ack() {
+        for frame in [&[0x90, 3, 0, 1, 0x80][..], &[0x90, 2, 0, 1]] {
+            assert_eq!(
+                mqtt311::parse_packets(frame),
+                vec![MqttPacket::SubRejected { packet_id: 1 }]
+            );
+        }
+    }
 
     #[test]
     fn parse_packets_splits_coalesced_suback_and_multiple_publishes() {

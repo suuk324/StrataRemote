@@ -84,9 +84,11 @@ struct StreamView: View {
 
     private var canControl: Bool {
         !viewOnly
+            && initialPanel != .files && initialPanel != .terminal
             && session.hostState?.allowInputControl != false
             && appIsActive
             && scenePhase == .active
+            && session.desktopVideoReady
             && session.state == .streaming
     }
 
@@ -177,9 +179,7 @@ struct StreamView: View {
         }
         .onChange(of: scenePhase) { phase in
             pipManager.setPreparingForBackground(phase != .active)
-            if phase == .active {
-                session.handleForegroundResume()
-            }
+            session.setVideoPresentationActive(phase == .active)
         }
         .onChange(of: session.state) { newState in
             if case .reconnecting = newState {
@@ -762,7 +762,7 @@ struct StreamView: View {
                         Text("正在连接 \(host.name)")
                             .font(.headline)
                             .foregroundStyle(.white)
-                        Text(statusMessage)
+                        Text(session.firstFrameTimedOut ? "已连接，等待画面超时" : statusMessage)
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.72))
                             .multilineTextAlignment(.center)
@@ -794,6 +794,10 @@ struct StreamView: View {
                         .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
 
+                    if session.firstFrameTimedOut {
+                        Button("重试画面") { session.retryFirstFrame() }
+                            .buttonStyle(.borderedProminent)
+                    }
                     Button("取消连接") {
                         disconnectAndExit()
                     }
@@ -955,6 +959,7 @@ struct StreamView: View {
 
     private func setupOnAppear() {
         appIsActive = (UIApplication.shared.applicationState == .active)
+        session.setVideoPresentationActive(scenePhase == .active)
         orientation.onOrientationDenied = { msg in showToast(msg) }
         orientation.enterStream(preferredMode: appState.preferences.streamOrientationMode)
         restorePerHostPreferences()
@@ -1325,11 +1330,39 @@ struct StreamView: View {
             connectingTransitionView(statusMessage: msg)
                 .padding(.vertical, max(safeInsets.top, safeInsets.bottom))
                 .zIndex(30)
+        } else if session.state == .streaming && !session.desktopVideoReady
+                    && initialPanel != .files && initialPanel != .terminal {
+            VStack {
+                HStack(spacing: 8) {
+                    if session.firstFrameTimedOut {
+                        Text("画面未恢复，输入已暂停")
+                        Button { session.retryFirstFrame() } label: { Text("重试画面").underline() }
+                    } else {
+                        ProgressView().tint(.white).scaleEffect(0.8)
+                        Text("正在等待新画面，输入已暂停")
+                    }
+                }
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .strataCapsuleGlass(tint: LumaTheme.brandBlue.opacity(0.65), dark: true)
+                .padding(.top, max(16, safeInsets.top + 8))
+                Spacer()
+            }
+            .zIndex(16)
         } else if case .reconnecting(_, let msg) = session.state {
             VStack {
                 HStack(spacing: 8) {
-                    ProgressView().tint(.white).scaleEffect(0.8)
-                    Text(msg).font(.caption.bold()).foregroundStyle(.white)
+                    if session.firstFrameTimedOut {
+                        Text("等待画面超时").font(.caption.bold()).foregroundStyle(.white)
+                        Button("重试画面") { session.retryFirstFrame() }
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                    } else {
+                        ProgressView().tint(.white).scaleEffect(0.8)
+                        Text(msg).font(.caption.bold()).foregroundStyle(.white)
+                    }
                     Button("退出") { disconnectAndExit() }
                         .font(.caption.bold())
                         .foregroundStyle(.white)

@@ -1,4 +1,5 @@
 pub mod assist;
+pub mod audio;
 pub mod diag;
 pub mod lan;
 pub mod nat;

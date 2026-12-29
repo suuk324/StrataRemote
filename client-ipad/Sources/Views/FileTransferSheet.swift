@@ -13,6 +13,9 @@ struct FileTransferSheet: View {
 
     @State private var showRemotePicker = false
     @State private var showFileImporter = false
+    @State private var showPhotoImporter = false
+    @State private var filePickerGeneration: UInt64?
+    @State private var photoPickerGeneration: UInt64?
     @State private var pendingPhoto: PhotoSelection?
     @State private var statusBanner: String?
     @State private var uploadTargetDir: String? = nil
@@ -20,24 +23,25 @@ struct FileTransferSheet: View {
     private struct PhotoSelection {
         let id = UUID()
         let item: PhotosPickerItem
-        let target: String?
         let connectionGeneration: UInt64
     }
 
     private var photoSelection: Binding<PhotosPickerItem?> {
-        Binding(get: { pendingPhoto?.item }, set: { item in
+        Binding(get: { pendingPhoto?.item }, set: { [owner = session.fileTransferConnectionGeneration] item in
+            guard owner == photoPickerGeneration else { return }
             guard let item = item else {
                 pendingPhoto = nil
                 return
             }
-            guard let generation = session.fileTransferConnectionGeneration else {
+            guard let generation = photoPickerGeneration,
+                  session.fileTransferConnectionGeneration == generation else {
                 pendingPhoto = nil
-                statusBanner = "连接电脑后才能上传相册文件"
+                statusBanner = "连接已变化，请重新选择相册文件"
                 return
             }
+            photoPickerGeneration = nil
             pendingPhoto = PhotoSelection(
                 item: item,
-                target: uploadTargetDir,
                 connectionGeneration: generation
             )
             statusBanner = nil
@@ -113,7 +117,14 @@ struct FileTransferSheet: View {
                         }
                         .buttonStyle(.plain)
 
-                        PhotosPicker(selection: photoSelection, matching: .any(of: [.images, .videos]), preferredItemEncoding: .current) {
+                        Button {
+                            guard let generation = session.fileTransferConnectionGeneration else {
+                                statusBanner = "连接电脑后才能上传相册文件"
+                                return
+                            }
+                            photoPickerGeneration = generation
+                            showPhotoImporter = true
+                        } label: {
                             entryRowCard(
                                 icon: "photo.on.rectangle.angled",
                                 title: "上传相册照片 / 视频到电脑",
@@ -122,12 +133,12 @@ struct FileTransferSheet: View {
                                 showChevron: true
                             )
                         }
+                        .buttonStyle(.plain)
                         .disabled(session.canCancelFileTransfer || pendingPhoto != nil)
 
                         Button {
                             StrataHaptics.light()
-                            uploadTargetDir = nil
-                            showFileImporter = true
+                            presentFileImporter(targetDir: nil)
                         } label: {
                             entryRowCard(
                                 icon: "doc.badge.arrow.up",
@@ -184,6 +195,8 @@ struct FileTransferSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") {
+                        filePickerGeneration = nil
+                        photoPickerGeneration = nil
                         pendingPhoto = nil
                         dismiss()
                     }
@@ -192,10 +205,7 @@ struct FileTransferSheet: View {
             .navigationDestination(isPresented: $showRemotePicker) {
                 RemoteFilePickerView(
                     session: session,
-                    onUploadHere: { dir in
-                        uploadTargetDir = dir
-                        showFileImporter = true
-                    },
+                    onUploadHere: { dir in presentFileImporter(targetDir: dir) },
                     onDownloadQueued: {
                         showRemotePicker = false
                     }
@@ -207,16 +217,44 @@ struct FileTransferSheet: View {
                 }
             }
             .onChange(of: session.fileTransferConnectionGeneration) { generation in
+                showRemotePicker = false
+                if let previous = filePickerGeneration, previous != generation {
+                    filePickerGeneration = nil
+                    if showFileImporter {
+                        showFileImporter = false
+                        statusBanner = "连接已变化，请重新选择文件"
+                    }
+                }
+                if let previous = photoPickerGeneration, previous != generation {
+                    photoPickerGeneration = nil
+                    if showPhotoImporter {
+                        showPhotoImporter = false
+                        statusBanner = "连接已变化，请重新选择相册文件"
+                    }
+                }
                 if let selection = pendingPhoto, selection.connectionGeneration != generation {
                     pendingPhoto = nil
                     statusBanner = "连接已变化，请重新选择相册文件"
                 }
             }
-            .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item]) { result in
+            .photosPicker(
+                isPresented: $showPhotoImporter,
+                selection: photoSelection,
+                matching: .any(of: [.images, .videos]),
+                preferredItemEncoding: .current
+            )
+            .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item]) { [owner = session.fileTransferConnectionGeneration] result in
+                guard owner == filePickerGeneration else { return }
+                guard let generation = filePickerGeneration,
+                      session.fileTransferConnectionGeneration == generation else {
+                    statusBanner = "连接已变化，请重新选择文件"
+                    return
+                }
+                filePickerGeneration = nil
                 switch result {
                 case .success(let url):
                     statusBanner = nil
-                    session.uploadLocalFile(url: url, targetDir: uploadTargetDir)
+                    session.uploadLocalFile(url: url, targetDir: uploadTargetDir, connectionGeneration: generation)
                 case .failure(let error):
                     statusBanner = "无法打开文件：\(error.localizedDescription)"
                 }
@@ -228,6 +266,18 @@ struct FileTransferSheet: View {
         }
     }
 
+    // The system picker may outlive the connection that opened it. Capture
+    // the destination before presenting, not when the URL is returned.
+    private func presentFileImporter(targetDir: String?) {
+        guard let generation = session.fileTransferConnectionGeneration else {
+            statusBanner = "连接电脑后才能上传文件"
+            return
+        }
+        uploadTargetDir = targetDir
+        filePickerGeneration = generation
+        showFileImporter = true
+    }
+
     @MainActor
     private func importPhoto(_ selection: PhotoSelection) async {
         guard isCurrent(selection) else { return }
@@ -237,7 +287,7 @@ struct FileTransferSheet: View {
             guard let photo = result else { throw TransferIOError.unreadableSource }
             session.uploadImportedPhoto(
                 photo,
-                targetDir: selection.target,
+                targetDir: nil,
                 connectionGeneration: selection.connectionGeneration
             )
             statusBanner = nil
