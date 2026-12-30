@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      intel_validation:
+        description: Use Intel macOS runners for sharing and Xcode 26 checks when Arm runners are unavailable
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   verify-and-build-ipa:
@@ -164,7 +170,7 @@ jobs:
           retention-days: 30
 
   verify-ios-sharing-extension:
-    runs-on: macos-15
+    runs-on: ${{ inputs.intel_validation && 'macos-15-intel' || 'macos-15' }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
       APP_DIR: build/DerivedDataSharing/Build/Products/Release-iphoneos/Strata.app
@@ -223,7 +229,7 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$appex/Info.plist")" = "com.apple.broadcast-services-upload"
 
   verify-ios-xcode26-liquid-glass:
-    runs-on: macos-26
+    runs-on: ${{ inputs.intel_validation && 'macos-26-intel' || 'macos-26' }}
     env:
       APP_DIR: build/DerivedDataXcode26/Build/Products/Release-iphoneos/Strata.app
     steps:
