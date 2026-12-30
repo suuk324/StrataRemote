@@ -1,3 +1,6 @@
+mod observed;
+pub use observed::ObservedPath;
+
 use std::{
     collections::HashMap,
     io,

@@ -296,10 +296,14 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
             guard surface.isCurrent else { return }
             session?.recordFirstPresentation(generation: generation, at: presentedTime, surface: surface)
         }
+        renderer?.onVideoSubmitted = { [weak session] generation in
+            guard surface.isCurrent else { return }
+            session?.recordFrameEvent(.submitted, generation: generation)
+        }
         session.videoDecoder.onDecodedFrame = { [weak self, weak session] pb, decodeMs, fullRange, hdr10, generation in
             guard surface.isCurrent else { return }
+            session?.recordFrameEvent(.decoded(decodeMs), generation: generation)
             self?.renderer?.enqueue(pb, isFullRange: fullRange, isHdr10: hdr10, connectionGeneration: generation)
-            session?.recordDecodeLatency(decodeMs)
         }
         session.videoDecoder.onSampleBuffer = { [weak self] sampleBuffer, isIdr in
             guard surface.isCurrent else { return }

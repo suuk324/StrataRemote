@@ -110,6 +110,7 @@ struct RemoteTerminalSheet: View {
             }
         }
         .onChange(of: session.state) { state in
+            if state != .streaming { commandText = "" }
             if state == .streaming {
                 termId = UInt32.random(in: 1...UInt32.max)
                 session.openRemoteTerminal(termId: termId, cols: columns, rows: rows)

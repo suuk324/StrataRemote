@@ -481,6 +481,9 @@ fn offline_lan_end_to_end_ffi_media_cursor_telemetry_and_uplink() {
             "os": "Windows",
             "mac_addr": "AA:BB:CC:DD:EE:FF",
             "lan_ips": ["127.0.0.1"],
+            // Discovery also saw a tethering candidate. This connection
+            // actually wins on loopback, so it must never be reported as USB.
+            "is_usb": true,
             "media_port": host_port,
             "ed25519_hex": host_pub_hex,
         })
@@ -558,6 +561,11 @@ fn offline_lan_end_to_end_ffi_media_cursor_telemetry_and_uplink() {
     let telems = cap.json_events(EVENT_TELEMETRY);
     assert!(!telems.is_empty());
     assert_eq!(telems[0]["route_kind"], "lan");
+    assert_eq!(telems[0]["egress"], "unknown");
+    let states = cap.json_events(EVENT_STATE);
+    assert!(states.iter().any(|s| s["usb_candidate"] == true));
+    assert!(states.iter().any(|s| s["state"] == "connected_lan" && s["route"] == "lan"));
+    assert!(!states.iter().any(|s| s["route"] == "usb"));
     assert_eq!(telems[0]["codec"], "hevc_10bit_hdr");
     assert_eq!(telems[0]["resolution"], "2560x1440");
 
@@ -1544,7 +1552,7 @@ async fn v5_0_5_try_network_roam_two_waves_and_aead_validation() {
         transport: ActiveTransport::Offline {
             udp: ctrl_sock,
             remote: host_addr,
-            is_usb: false,
+            route_detail: strata_core::v5::relay::ObservedPath::offline(host_addr),
             buf: vec![0u8; 2048],
         },
         session_id: sid,

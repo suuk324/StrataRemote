@@ -1318,16 +1318,19 @@ struct ControlCenterOverlay: View {
                     Text("分辨率：\(session.stats.resolutionText) · \(session.stats.codecText)")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.75))
-                    Text("实时速率：\(Int(session.stats.fps.rounded())) fps · \(bitrateText) · RTT \(Int(session.stats.rttMs.rounded()))ms · 抖动 \(String(format: "%.1f", session.stats.jitterMs))ms")
+                    Text(session.stats.frameLabel)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.85))
+                    Text("\(bitrateText) · RTT \(Int(session.stats.rttMs.rounded()))ms · 抖动 \(String(format: "%.1f", session.stats.jitterMs))ms")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.75))
                     Text("丢包与纠错：丢包 \(String(format: "%.1f", session.stats.lossPct))% · FEC 恢复 \(session.stats.fecRecovered) 包 · 重传 \(session.stats.nackRetransmits) 次")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.68))
                     if !session.routeProbeLog.isEmpty {
-                        Button("复制线路探测日志") {
-                            UIPasteboard.general.string = session.routeProbeLog.joined(separator: "\n")
-                            onNotice("已复制线路日志")
+                        Button("复制脱敏诊断") {
+                            UIPasteboard.general.string = session.diagnosticJSON
+                            onNotice("已复制脱敏诊断")
                         }
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Color(red: 0.34, green: 0.66, blue: 1.0))

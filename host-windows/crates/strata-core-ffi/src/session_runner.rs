@@ -25,7 +25,7 @@ use strata_core::v5::nat::{
 };
 use strata_core::v5::pacer::MAX_BURST_BYTES;
 use strata_core::v5::relay::{
-    classify_direct_path_kind, is_lan_socket_addr, is_mesh_socket_addr, is_usb_socket_addr,
+    is_lan_socket_addr, is_mesh_socket_addr, is_usb_socket_addr, ObservedPath,
     ConnectionPath, HotUpgradeController, MigratingRoute, TransportEvent, TurnNode, TurnProtocol,
     TurnTransportRace,
 };
@@ -283,12 +283,12 @@ pub enum ActiveTransport {
     Offline {
         udp: Arc<UdpSocket>,
         remote: SocketAddr,
-        is_usb: bool,
+        route_detail: ObservedPath,
         buf: Vec<u8>,
     },
     Migrating {
         route: MigratingRoute,
-        route_detail: &'static str,
+        route_detail: ObservedPath,
     },
 }
 
@@ -350,17 +350,14 @@ impl ActiveTransport {
         }
     }
 
-    fn route_kind(&self) -> &'static str {
+    fn observation(&self) -> ObservedPath {
         match self {
-            Self::Offline { is_usb, .. } => {
-                if *is_usb {
-                    "usb"
-                } else {
-                    "lan"
-                }
-            }
-            Self::Migrating { route_detail, .. } => route_detail,
+            Self::Offline { route_detail, .. } | Self::Migrating { route_detail, .. } => *route_detail,
         }
+    }
+
+    fn route_kind(&self) -> &'static str {
+        self.observation().kind
     }
 
     fn state_name(&self) -> &'static str {
@@ -617,6 +614,7 @@ pub fn telemetry_json(
     json!({
         "route": transport.route_label_zh(),
         "route_kind": transport.route_kind(),
+        "egress": transport.observation().egress,
         "route_raw": route_raw,
         "rtt_ms": t.rtt_ms,
         "jitter_ms": t.jitter_ms,
@@ -895,6 +893,7 @@ async fn run_v5_session_inner(
         &json!({
             "state": est.transport.state_name(),
             "route": est.transport.route_kind(),
+            "egress": est.transport.observation().egress,
             "session_id": hex::encode(est.session_id),
             "peer_id": if !opts.peer_id.is_empty() { opts.peer_id.as_str() } else { opts.device_code.as_str() },
             "mode": if profile.mode == StreamMode::Headless { "headless" } else { "stream" },
@@ -1198,7 +1197,7 @@ fn switch_to_direct(
     upgrading: &mut bool,
     sink: &CallbackSink,
 ) {
-    let detail = classify_direct_path_kind(direct.kind, direct.remote_addr);
+    let detail = ObservedPath::direct(direct.kind, direct.remote_addr);
     if let ActiveTransport::Migrating { route, route_detail } = &mut est.transport {
         route.switch(direct);
         let _ = route.release_drained_relay();
@@ -1314,7 +1313,7 @@ pub(crate) async fn try_network_roam(
     est.session.record_rtt(rtt);
     est.transport = ActiveTransport::Migrating {
         route,
-        route_detail: classify_direct_path_kind(kind, peer),
+        route_detail: ObservedPath::direct(kind, peer),
     };
     est.upgrade_rx = None;
     est._upgrade_job = None;
@@ -1335,6 +1334,7 @@ fn emit_state(transport: &ActiveTransport, state: &str, detail: Option<&str>, si
         &json!({
             "state": state,
             "route": transport.route_kind(),
+            "egress": transport.observation().egress,
             "detail": detail,
         }),
     );
@@ -1533,9 +1533,11 @@ async fn connect_mode_assist(
             route_detail: conn
                 .route
                 .direct_path()
-                .map(|dp| classify_direct_path_kind(dp.kind, dp.remote_addr))
-                .or_else(|| conn.route.active_relay_protocol().map(turn_protocol_label))
-                .unwrap_or("relay"),
+                .map(|dp| ObservedPath::direct(dp.kind, dp.remote_addr))
+                .unwrap_or_else(|| ObservedPath {
+                    kind: conn.route.active_relay_protocol().map(turn_protocol_label).unwrap_or("relay"),
+                    egress: "unknown",
+                }),
             route: conn.route,
         },
         session_id: conn.session_id,
@@ -1623,8 +1625,9 @@ async fn connect_offline_candidates(
         EVENT_STATE,
         &json!({
             "state": "connecting_lan",
-            "route": if is_usb { "usb" } else { "lan" },
-            "detail": if is_usb { "正在建立 USB 直连通道" } else { "正在建立局域网直连" },
+            "route": "lan",
+            "usb_candidate": is_usb,
+            "detail": if is_usb { "正在尝试局域网和 USB 候选线路" } else { "正在建立局域网直连" },
         }),
     );
 
@@ -1683,14 +1686,14 @@ async fn connect_offline_candidates(
         let deadline = tokio::time::Instant::now() + handshake_timeout;
         match connect_offline(&sock, remote, &peer, pending, auth, deadline).await {
             Ok(est) => {
-                let remote_usb = is_usb || is_usb_socket_addr(est.remote_addr);
+                let route_detail = ObservedPath::offline(est.remote_addr);
                 return Ok(EstablishedSession {
                     session: est.session,
                     peer_addresses: addrs.to_vec(),
                     transport: ActiveTransport::Offline {
                         udp: sock,
                         remote: est.remote_addr,
-                        is_usb: remote_usb,
+                        route_detail,
                         buf: vec![0u8; 2048],
                     },
                     session_id: sid,
@@ -1932,7 +1935,7 @@ pub(crate) async fn connect_mode_group_wan(
     let mut upgrade_job = None;
     let transport = match path {
         ConnectionPath::Direct(direct) => {
-            let detail = classify_direct_path_kind(direct.kind, direct.remote_addr);
+            let detail = ObservedPath::direct(direct.kind, direct.remote_addr);
             let route = MigratingRoute::direct(direct);
             session.set_route(route.current_route());
             ActiveTransport::Migrating {
@@ -2000,7 +2003,7 @@ pub(crate) async fn connect_mode_group_wan(
             upgrade_rx = Some(urx);
             ActiveTransport::Migrating {
                 route,
-                route_detail: proto,
+                route_detail: ObservedPath { kind: proto, egress: "unknown" },
             }
         }
     };

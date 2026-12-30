@@ -61,6 +61,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     private var pendingSmoothFrame: (CVPixelBuffer, Bool, Bool, CFTimeInterval)?
     private var resetPresentationOnEnqueue = false
     private var presentationRevision: UInt64 = 0
+    private var submissions = VideoSubmissionTracker()
 
     func awaitNextVideoPresentation() {
         lock.lock()
@@ -146,6 +147,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
     private(set) var renderedRectNormalized: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
     var onFirstPresentedFrame: ((UInt64, CFTimeInterval) -> Void)?
+    var onVideoSubmitted: ((UInt64) -> Void)?
 
     var currentCursorNormalizedY: Float {
         lock.lock()
@@ -236,6 +238,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         displayLink?.invalidate()
         displayLink = nil
         onFirstPresentedFrame = nil
+        onVideoSubmitted = nil
         mtkView?.delegate = nil
     }
 
@@ -321,6 +324,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         } else {
             pendingSmoothFrame = nil
             latestPixelBuffer = pixelBuffer
+            submissions.advance()
             self.isFullRange = isFullRange
             self.isHdr10 = isHdr10
         }
@@ -436,6 +440,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         guard let (buffer, fullRange, hdr10, _) = pendingSmoothFrame else { return }
         pendingSmoothFrame = nil
         latestPixelBuffer = buffer
+        submissions.advance()
         isFullRange = fullRange
         isHdr10 = hdr10
         videoSize = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
@@ -507,6 +512,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let fullRange = isFullRange
         let hdr10 = isHdr10
         let revision = presentationRevision
+        let drawnImage = submissions.revision
+        let drawnGeneration = videoGeneration
         let pendingPresentation = resetPresentationOnEnqueue || videoGeneration == generationReportedAsPresented ? nil : videoGeneration
         let cVis = cursorVisible && showRemoteCursor
         let cEntry: CursorTextureEntry?
@@ -697,5 +704,10 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         }
         cmdBuf.present(drawable)
         cmdBuf.commit()
+        lock.lock()
+        let isNewImage = !resetPresentationOnEnqueue && revision == presentationRevision
+            && drawnGeneration == videoGeneration && submissions.commit(drawnImage)
+        lock.unlock()
+        if isNewImage, let drawnGeneration { onVideoSubmitted?(drawnGeneration) }
     }
 }

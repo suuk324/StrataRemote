@@ -604,7 +604,7 @@ struct HomeView: View {
                                         VStack(alignment: .leading, spacing: 2) {
                                             HStack(spacing: 6) {
                                                 Text(d.name).font(.subheadline.bold())
-                                                Text(d.isUsb ? "USB 直连" : "局域网")
+                                                Text(d.isUsb ? "USB 候选" : "局域网")
                                                     .font(.system(size: 10, weight: .semibold))
                                                     .padding(.horizontal, 6)
                                                     .padding(.vertical, 2)
@@ -733,9 +733,9 @@ struct HomeView: View {
                 .frame(width: 70, height: 70)
                 .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
                 .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
-            Text("还没有绑定的电脑")
+            Text("连接我的电脑")
                 .font(.title3.bold())
-            Text("在 Windows 电脑上打开「Strata Remote」，用下方扫码即可 1 秒安全绑定，在家出门全自动高速直连。")
+            Text("打开电脑端的「管理设备空间」，扫描空间码保存配对，下次可直接选择电脑。临时帮忙请扫「一次性协助」码，设备不会加入空间。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -973,10 +973,10 @@ struct HomeView: View {
                                     .foregroundStyle(.white)
                             }
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("扫一扫电脑端二维码（推荐）")
+                                Text("扫码连接电脑")
                                     .font(.headline)
                                     .foregroundStyle(.primary)
-                                Text("自动同步局域网、公网 IPv6、安全指纹与远程开机 MAC")
+                                Text("临时帮忙请扫一次性协助码。扫描设备空间码会保存配对。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -1568,8 +1568,8 @@ private struct OnboardingWelcomeSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 14) {
-                stepRow(num: "1", title: "电脑打开「Strata Remote」", desc: "自动就绪局域网与外网加密直连，零桌面干扰浮窗")
-                stepRow(num: "2", title: "扫码 1 秒安全绑定", desc: "自动同步安全指纹、多线路与快捷应用真实图标")
+                stepRow(num: "1", title: "连接我的电脑", desc: "在电脑端打开「管理设备空间」，扫描空间码保存配对。")
+                stepRow(num: "2", title: "一次性协助", desc: "临时帮忙请扫对方的协助码，仅本次生效，不加入设备空间。")
             }
             .padding(18)
             .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -1656,7 +1656,7 @@ private struct DeviceDetailView: View {
                                 Circle()
                                     .fill(isOnline ? LumaTheme.onlineGreen : Color.white.opacity(0.45))
                                     .frame(width: 7, height: 7)
-                                Text(isUsbOnline ? "USB 高速直连" : isLanOnline ? "局域网高速直连" : isGroupOnline ? "设备空间在线" : "离线")
+                                Text(isUsbOnline ? "发现 USB 候选线路" : isLanOnline ? "局域网在线" : isGroupOnline ? "设备空间在线" : "离线")
                                     .font(.caption.bold())
                                     .foregroundStyle(.white)
                             }

@@ -31,7 +31,7 @@ struct DeviceCardView: View {
     private var canRemoteControl: Bool { isOnline && allowDirect }
     private var statusText: String {
         if isOnline && !allowDirect { return "在线 · 仅控制端" }
-        if isUsbOnline { return "USB 直连" }
+        if isUsbOnline { return "USB 候选" }
         if isLanOnline { return "局域网直连" }
         return isGroupOnline ? "在线" : "离线"
     }

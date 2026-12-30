@@ -10,6 +10,12 @@ enum StreamConnectionState: Equatable {
     func fileTransferGeneration(_ generation: UInt64) -> UInt64? {
         self == .streaming ? generation : nil
     }
+
+    // A new transport can exist before the main queue replaces the previous UI.
+    func operationOwner(displayed: UInt64?, transport: UInt64) -> UInt64? {
+        guard displayed == transport else { return nil }
+        return fileTransferGeneration(transport)
+    }
 }
 
 /// Await a presentation at startup, after switching sources, or following

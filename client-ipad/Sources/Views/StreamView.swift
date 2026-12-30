@@ -717,10 +717,16 @@ struct StreamView: View {
         return VStack(alignment: .leading, spacing: 2) {
             if let start = sessionStartDate { StreamElapsedClock(start: start) }
             Text(session.stats.upgrading ? "\(session.activeRouteLabel) ↗直连探测" : session.activeRouteLabel)
-            Text("\(Int(session.stats.fps.rounded())) fps")
+            if let rates = session.stats.rates {
+                Text("接收 \(rates.received) · 提交 \(rates.submitted) fps")
+            } else {
+                Text("等待帧率采样")
+            }
             Text(bitrateStr)
             Text("RTT \(Int(session.stats.rttMs.rounded()))ms · 抖动 \(String(format: "%.1f", session.stats.jitterMs))ms")
-            Text(String(format: "%.1f ms dec", session.stats.decodeMs))
+            if let ms = session.stats.rates?.decodeMs {
+                Text(String(format: "解码 %.1f ms", ms))
+            }
             Text("丢包 \(String(format: "%.1f", session.stats.lossPct))% · FEC \(session.stats.fecRecovered)")
             Text(session.stats.resolutionText)
             Text(session.stats.codecText)
@@ -762,7 +768,7 @@ struct StreamView: View {
                         Text("正在连接 \(host.name)")
                             .font(.headline)
                             .foregroundStyle(.white)
-                        Text(session.firstFrameTimedOut ? "已连接，等待画面超时" : statusMessage)
+                        Text(session.connectStage == .waitingForFirstFrame ? session.frameWaitLabel : statusMessage)
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.72))
                             .multilineTextAlignment(.center)
@@ -895,10 +901,10 @@ struct StreamView: View {
                         }
                     }
                     .frame(maxHeight: 92)
-                    Button("复制线路诊断") {
-                        UIPasteboard.general.string = session.routeProbeLog.joined(separator: "\n")
+                    Button("复制脱敏诊断") {
+                        UIPasteboard.general.string = session.diagnosticJSON
                         StrataHaptics.success()
-                        showToast("已复制线路诊断")
+                        showToast("已复制脱敏诊断")
                     }
                     .padding(.top, 4)
                 }
@@ -1335,8 +1341,9 @@ struct StreamView: View {
             VStack {
                 HStack(spacing: 8) {
                     if session.firstFrameTimedOut {
-                        Text("画面未恢复，输入已暂停")
+                        Text(session.frameWaitLabel)
                         Button { session.retryFirstFrame() } label: { Text("重试画面").underline() }
+                        Button("退出") { disconnectAndExit() }
                     } else {
                         ProgressView().tint(.white).scaleEffect(0.8)
                         Text("正在等待新画面，输入已暂停")
@@ -1355,7 +1362,7 @@ struct StreamView: View {
             VStack {
                 HStack(spacing: 8) {
                     if session.firstFrameTimedOut {
-                        Text("等待画面超时").font(.caption.bold()).foregroundStyle(.white)
+                        Text(session.frameWaitLabel).font(.caption.bold()).foregroundStyle(.white)
                         Button("重试画面") { session.retryFirstFrame() }
                             .font(.caption.bold())
                             .foregroundStyle(.white)
