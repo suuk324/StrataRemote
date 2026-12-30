@@ -902,7 +902,7 @@ struct StreamView: View {
                     }
                     .frame(maxHeight: 92)
                     Button("复制脱敏诊断") {
-                        UIPasteboard.general.string = session.diagnosticJSON
+                        session.copyLocalDiagnostic()
                         StrataHaptics.success()
                         showToast("已复制脱敏诊断")
                     }

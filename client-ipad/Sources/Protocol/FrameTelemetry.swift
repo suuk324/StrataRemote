@@ -9,7 +9,9 @@ struct VideoSubmissionTracker {
     mutating func advance() { revision &+= 1 }
 
     mutating func commit(_ drawn: UInt64) -> Bool {
-        guard drawn != committed else { return false }
+        // Ignore an older draw that returns after a newer submission.
+        let advance = drawn &- committed
+        guard advance > 0, advance < (UInt64(1) << 63) else { return false }
         committed = drawn
         return true
     }
@@ -72,6 +74,12 @@ struct FrameRateWindow {
 }
 
 enum StreamDiagnostic {
+    /// A queued automatic paste must still refer to the exact change the
+    /// watcher observed. The user can always send a new item manually.
+    static func canSync(observed: Int?, current: Int) -> Bool {
+        observed == nil || observed == current
+    }
+
     // No free-form strings, IDs, device names, IP addresses or route details.
     static func json(route: String, target: UInt32?, rates: FrameRates?, rttMs: Double?) -> String {
         let kind: String

@@ -47,6 +47,7 @@ final class FrameTelemetryTests: XCTestCase {
         tracker.advance()
         let newest = tracker.revision
         XCTAssertTrue(tracker.commit(newest))
+        XCTAssertFalse(tracker.commit(first))
         for _ in 0..<120 { XCTAssertFalse(tracker.commit(newest)) }
     }
 
@@ -66,6 +67,12 @@ final class FrameTelemetryTests: XCTestCase {
         let dirty = StreamDiagnostic.json(route: "lan 192.0.2.1\nsensitive", target: nil, rates: nil, rttMs: .nan)
         let safe = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(dirty.utf8)) as? [String: String])
         XCTAssertEqual(safe, ["schema": "strata.sample.v1", "platform": "ios", "route": "unknown"])
+    }
+
+    func testLocalDiagnosticCannotReplaceAnAutomaticClipboardRequest() {
+        XCTAssertTrue(StreamDiagnostic.canSync(observed: 8, current: 8))
+        XCTAssertFalse(StreamDiagnostic.canSync(observed: 8, current: 9))
+        XCTAssertTrue(StreamDiagnostic.canSync(observed: nil, current: 9))
     }
 
     func testToolActionsRequireDisplayedAndActualConnectionToAgree() {

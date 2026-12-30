@@ -1329,7 +1329,7 @@ struct ControlCenterOverlay: View {
                         .foregroundStyle(.white.opacity(0.68))
                     if !session.routeProbeLog.isEmpty {
                         Button("复制脱敏诊断") {
-                            UIPasteboard.general.string = session.diagnosticJSON
+                            session.copyLocalDiagnostic()
                             onNotice("已复制脱敏诊断")
                         }
                         .font(.system(size: 12, weight: .semibold))

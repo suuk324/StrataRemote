@@ -1725,11 +1725,22 @@ final class LumaStreamSession: ObservableObject {
         }
     }
 
-    func sendClipboardFromiPad(automatic: Bool = false) {
+    @MainActor
+    func copyLocalDiagnostic() {
+        let board = UIPasteboard.general
+        let sample = diagnosticJSON
+        board.setItems([["public.utf8-plain-text": sample]], options: [.localOnly: true])
+        clipboardChangeCount = board.changeCount
+        lastClipboardDigest = Data(SHA256.hash(data: Data(sample.utf8)))
+    }
+
+    func sendClipboardFromiPad(observedChange: Int? = nil) {
         guard let generation = fileTransferConnectionGeneration else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.connectionGeneration == generation, self.state == .streaming else { return }
             let pb = UIPasteboard.general
+            guard StreamDiagnostic.canSync(observed: observedChange, current: pb.changeCount) else { return }
+            let automatic = observedChange != nil
             if let text = pb.string, !text.isEmpty {
                 let bytes = Data(text.utf8)
                 let digest = Data(SHA256.hash(data: bytes))
@@ -2336,7 +2347,7 @@ final class LumaStreamSession: ObservableObject {
                     }
                     if currentCount != previous {
                         self.clipboardChangeCount = currentCount
-                        self.sendClipboardFromiPad(automatic: true)
+                        self.sendClipboardFromiPad(observedChange: currentCount)
                     }
                 }
             }
