@@ -412,6 +412,17 @@ const VIDEO_HEADER: usize = 36;
 const BLOCK_DATA: usize = 64;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const VIDEO_WINDOW: usize = 3;
+const MAX_VIDEO_WINDOW: usize = 8;
+const VIDEO_WINDOW_BYTES: usize = VIDEO_WINDOW * MAX_FRAME_BYTES;
+
+// Keep the first retransmission reachable at 60 fps on a longer path.
+// A short or unmeasured path keeps three slots. Neither side may retain
+// more payload than the original three maximum-size pictures.
+fn video_window(rtt: Option<Duration>) -> usize {
+    let horizon = rtt.unwrap_or_default().saturating_add(NACK_DELAY);
+    (horizon.as_millis().div_ceil(16) + 1)
+        .clamp(VIDEO_WINDOW as u128, MAX_VIDEO_WINDOW as u128) as usize
+}
 const MAX_NACKS: u8 = 2;
 const MAX_TIMED_IDR_REQUESTS: u8 = 3;
 const NACK_TAG: &[u8; 2] = b"N5";
@@ -454,6 +465,7 @@ pub struct VideoPreparation {
 
 pub struct PreparedVideo {
     route: Route,
+    payload_len: usize,
     frame_id: u32,
     pub is_keyframe: bool,
     data: Vec<Vec<u8>>,
@@ -534,12 +546,16 @@ impl VideoSealing {
     }
 
     fn finish(self, session: &mut Session) -> Vec<Vec<u8>> {
+        let limit = video_window(session.metrics.rtt);
         let history = &mut session.video.as_mut().expect("stream mode").tx_history;
-        if history.len() >= VIDEO_WINDOW {
-            history.pop_front();
+        let bytes = self.frame.payload_len;
+        let mut buffered = history.iter().map(|f| f.bytes).sum::<usize>();
+        while history.len() >= limit || buffered + bytes > VIDEO_WINDOW_BYTES {
+            buffered -= history.pop_front().expect("non-empty video history").bytes;
         }
         history.push_back(EncodedVideo {
             frame_id: self.frame.frame_id,
+            bytes,
             data: self.frame.data,
         });
         self.sealed
@@ -602,6 +618,7 @@ impl VideoPreparation {
         }
         Ok(PreparedVideo {
             route: self.route,
+            payload_len: header.len,
             frame_id: header.meta.frame_id,
             is_keyframe: frame.metadata.flags & KEYFRAME != 0,
             data,
@@ -841,6 +858,7 @@ fn read_u64(bytes: &[u8], at: usize) -> u64 {
 
 struct EncodedVideo {
     frame_id: u32,
+    bytes: usize,
     // Indexed by block * BLOCK_DATA + data shard.
     data: Vec<Vec<u8>>,
 }
@@ -1593,15 +1611,16 @@ impl Session {
             if delta && video.rejected_delta == Some(id) {
                 return Ok(Received::Pending);
             }
-            if video.pending.len() == VIDEO_WINDOW && delta
-                && video.protected_anchor(self.metrics.last_video)
-            {
-                video.rejected_delta = Some(id);
-                self.queue_rfi(None, now)?;
-                return Ok(Received::Pending);
-            }
-            if video.pending.len() == VIDEO_WINDOW {
+            let limit = video_window(self.metrics.rtt);
+            let mut buffered = video.pending.iter().map(|f| f.header.len).sum::<usize>();
+            while video.pending.len() >= limit || buffered + header.len > VIDEO_WINDOW_BYTES {
+                if delta && video.protected_anchor(self.metrics.last_video) {
+                    video.rejected_delta = Some(id);
+                    self.queue_rfi(None, now)?;
+                    return Ok(Received::Pending);
+                }
                 let expired = video.pending.pop_front().expect("video window full");
+                buffered -= expired.header.len;
                 if expired.complete() {
                     self.metrics.reference_drops += 1;
                 }
@@ -1655,8 +1674,8 @@ impl Session {
         let keyframe = header.meta.flags & KEYFRAME != 0;
         let decodable = keyframe || video.references(header, previous);
         if !decodable && !rfi && video.waiting_for_predecessor(at, previous) {
-            // Preserve the older partial frame for FEC/NACK repair. No new
-            // timer, allocation or extension of the three-picture window.
+            // Keep the earlier partial in the same bounded FEC/NACK window.
+            // A dependent picture never extends its predecessor's timeout.
             return Ok(Received::Pending);
         }
         let frame = video.pending.remove(at).expect("completed frame exists");
@@ -2234,6 +2253,60 @@ mod tests {
             }
         }
         frames
+    }
+
+    #[test]
+    fn delayed_nack_recovers_across_six_pictures_at_80ms() {
+        let (mut host, mut client) = make_pair();
+        let start = Instant::now();
+        for session in [&mut host, &mut client] {
+            session.record_rtt(Duration::from_millis(80));
+        }
+        let mut key = mk_frame(1, KEYFRAME);
+        key.bytes.resize(8_000, 0x31);
+        let packets = host.packetize_video(&key).unwrap();
+        let mut expected = vec![key];
+        assert!(feed_video(&mut client, &packets[..1], start).is_empty());
+        let nack = client.poll_runtime(start + NACK_DELAY, 0, 0).unwrap();
+        assert_eq!(client.metrics.nack_sent, 1);
+        for id in 2..=6 {
+            let at = start + Duration::from_millis((id - 1) * 17);
+            let p = mk_frame(id as u32, 0);
+            assert!(feed_video(&mut client, &host.packetize_video(&p).unwrap(), at).is_empty());
+            expected.push(p);
+        }
+        let due = start + Duration::from_millis(86);
+        for packet in &nack.datagrams {
+            host.ingest(&packet.bytes, due).unwrap();
+        }
+        let repair: Vec<_> = host.poll_runtime(due, 0, 0).unwrap().datagrams
+            .into_iter().map(|p| p.bytes).collect();
+        assert_eq!(feed_video(&mut client, &repair, due), expected);
+        assert_eq!((client.metrics.reference_drops, client.metrics.rfi_sent), (0, 0));
+    }
+
+    #[test]
+    fn extended_window_is_bounded_by_deadline_slots_and_original_payload_budget() {
+        assert_eq!(video_window(None), VIDEO_WINDOW);
+        assert_eq!(video_window(Some(Duration::from_millis(20))), VIDEO_WINDOW);
+        assert_eq!(video_window(Some(Duration::MAX)), MAX_VIDEO_WINDOW);
+        let (_, mut client) = make_pair();
+        let now = Instant::now();
+        client.record_rtt(Duration::from_millis(120));
+        let capacity = Route::Wan.video_payload_capacity();
+        for id in 1..=12 {
+            let header = VideoHeader {
+                meta: mk_frame(id, KEYFRAME).metadata,
+                len: MAX_FRAME_BYTES,
+                capacity,
+                recovery_base: None,
+            };
+            let first = header.encode(0, BLOCK_DATA, 0, 0, &vec![0; capacity]);
+            client.receive_video(&first, now).unwrap();
+            let pending = &client.video.as_ref().unwrap().pending;
+            assert!(pending.iter().map(|p| p.header.len).sum::<usize>() <= VIDEO_WINDOW_BYTES);
+        }
+        assert_eq!(client.video.as_ref().unwrap().pending.len(), VIDEO_WINDOW);
     }
 
     #[test]

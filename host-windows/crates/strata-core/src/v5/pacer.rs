@@ -317,6 +317,13 @@ impl PacerTx {
         Ok(())
     }
 
+    /// A single producer can leave a dependent frame upstream until the pacer
+    /// takes its predecessor. The worker only empties the slot. This is not
+    /// a reservation for multiple concurrent publishers.
+    pub fn video_slot_available(&self) -> bool {
+        self.shared.video.try_lock().is_ok_and(|slot| slot.is_none())
+    }
+
     /// Replaces the unread frame in one operation and drops the old frame outside the lock.
     pub fn publish_video(&self, packets: Vec<Vec<u8>>) -> Result<()> {
         self.publish_video_frame(packets, false)
@@ -688,6 +695,29 @@ fn run<F: FnMut(&PacedPacket) -> io::Result<()>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_producer_can_preserve_an_unread_prediction() {
+        let (sent_tx, sent_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let pacer = Pacer::spawn(1180, 10_000, 0, move |packet| {
+            sent_tx.send(packet.bytes[0]).unwrap();
+            if packet.bytes[0] == 1 {
+                // Freeze just this test's worker while a second frame is queued.
+                let _ = resume_rx.recv_timeout(Duration::from_secs(2));
+            }
+            Ok(())
+        }).unwrap();
+        let tx = pacer.sender();
+        tx.publish_video_frame(vec![vec![1]], true).unwrap();
+        assert_eq!(sent_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+        assert!(tx.video_slot_available());
+        tx.publish_video(vec![vec![2]]).unwrap();
+        assert!(!tx.video_slot_available());
+        resume_tx.send(()).unwrap();
+        assert_eq!(sent_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 2);
+        assert_eq!(tx.stats().replaced_frames, 0);
+    }
 
     #[test]
     fn idle_burst_cap_unblocks_frame_start_for_lan_and_wan() {
