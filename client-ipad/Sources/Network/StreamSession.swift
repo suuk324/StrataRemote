@@ -69,6 +69,7 @@ struct StreamStatsSnapshot {
     var lossPct: Double = 0
     var jitterMs: Double = 0
     var fecRecovered: UInt64 = 0
+    var referenceDrops: UInt64 = 0
     var nackRetransmits: UInt64 = 0
     var routeKind: String = ""
     var upgrading: Bool = false
@@ -962,6 +963,7 @@ final class LumaStreamSession: ObservableObject {
             self.stats.bitrateMbps = snap.bitrateKbps / 1000.0
             self.stats.lossPct = snap.lossPct ?? 0
             self.stats.fecRecovered = snap.fecRecovered
+            self.stats.referenceDrops = snap.referenceDrops ?? 0
             self.stats.nackRetransmits = snap.nackRetransmits ?? 0
             self.stats.upgrading = snap.upgrading
             if !snap.resolution.isEmpty { self.stats.resolutionText = snap.resolution }

@@ -64,6 +64,7 @@ struct StrataV5TelemetrySnapshot: Decodable, Equatable {
     let fecRecovered: UInt64
     let nackRetransmits: UInt64?
     let rfiSent: UInt64?
+    let referenceDrops: UInt64?
     let codec: String
     let resolution: String
     let upgrading: Bool
@@ -79,6 +80,7 @@ struct StrataV5TelemetrySnapshot: Decodable, Equatable {
         case fecRecovered = "fec_recovered"
         case nackRetransmits = "nack_retransmits"
         case rfiSent = "rfi_sent"
+        case referenceDrops = "reference_drops"
     }
 }
 

@@ -116,6 +116,7 @@ pub struct Session {
     arq_fragments: [HashMap<u64, ArqFragments>; 2],
     metrics: Measurements,
     peer_loss: Option<f64>,
+    peer_loss_at: Option<Instant>,
     last_rx_at: Instant,
 }
 
@@ -154,6 +155,7 @@ impl Session {
             arq_fragments: std::array::from_fn(|_| HashMap::new()),
             metrics: Measurements::new(Instant::now()),
             peer_loss: None,
+            peer_loss_at: None,
             last_rx_at: Instant::now(),
         }
     }
@@ -188,6 +190,7 @@ impl Session {
         }
         self.outgoing.retain(|packet| packet.bytes.len() <= route.mtu());
         self.peer_loss = None;
+        self.peer_loss_at = None;
         self.metrics.start = now;
         self.metrics.frames = 0;
         self.metrics.wire_bytes = 0;
@@ -656,6 +659,8 @@ pub struct V5Telemetry {
     pub fec_recovered: u64,
     pub nack_sent: u64,
     pub rfi_sent: u64,
+    /// Complete pictures withheld because their reference was not confirmed.
+    pub reference_drops: u64,
     pub codec: Option<VideoCodecId>,
     pub width: Option<u16>,
     pub height: Option<u16>,
@@ -674,6 +679,7 @@ struct Measurements {
     fec_recovered: u64,
     nack_sent: u64,
     rfi_sent: u64,
+    reference_drops: u64,
 }
 
 impl Measurements {
@@ -691,6 +697,7 @@ impl Measurements {
             fec_recovered: 0,
             nack_sent: 0,
             rfi_sent: 0,
+            reference_drops: 0,
         }
     }
 
@@ -723,6 +730,7 @@ impl Measurements {
             fec_recovered: self.fec_recovered,
             nack_sent: self.nack_sent,
             rfi_sent: self.rfi_sent,
+            reference_drops: self.reference_drops,
             codec: self.last_video.map(|meta| meta.codec),
             width: self.last_video.map(|meta| meta.width),
             height: self.last_video.map(|meta| meta.height),
@@ -910,6 +918,29 @@ impl PartialVideo {
         }
     }
 
+    fn complete(&self) -> bool {
+        self.blocks.iter().all(|block| {
+            block.as_ref().is_some_and(|block| block.missing.is_some())
+        })
+    }
+
+    // Assemble only after the reference chain is accepted. A quarantined
+    // delta occupies its existing window slot, never a second frame buffer.
+    fn into_frame(self) -> VideoFrame {
+        let mut bytes = Vec::with_capacity(self.header.len);
+        for (index, block) in self.blocks.into_iter().enumerate() {
+            let mut remaining = self.header.block_bytes(index);
+            let block = block.expect("completed block");
+            for shard in block.shards.into_iter().take(block.k) {
+                let shard = shard.expect("recovered data shard");
+                let take = shard.len().min(remaining);
+                bytes.extend_from_slice(&shard[..take]);
+                remaining -= take;
+            }
+        }
+        VideoFrame { metadata: self.header.meta, bytes }
+    }
+
     fn loss(&self) -> (usize, usize) {
         if self.crossed_paths {
             return (0, 0);
@@ -980,6 +1011,7 @@ struct VideoState {
     tx_history: VecDeque<EncodedVideo>,
     last_good: Option<u32>,
     retired: Option<u32>,
+    rejected_delta: Option<u32>,
     resume_due: Option<Instant>,
     rfi_at: Option<Instant>,
     rfi_started_at: Option<Instant>,
@@ -988,6 +1020,68 @@ struct VideoState {
 }
 
 impl VideoState {
+    fn compatible(previous: VideoMetadata, next: VideoMetadata) -> bool {
+        previous.codec == next.codec && previous.width == next.width
+            && previous.height == next.height
+            && (previous.flags ^ next.flags) & (FULL_RANGE | HDR10 | YUV444) == 0
+    }
+
+    fn references(&self, header: VideoHeader, previous: Option<VideoMetadata>) -> bool {
+        previous.is_some_and(|meta| {
+            self.last_good == Some(meta.frame_id)
+                && Self::compatible(meta, header.meta)
+                && (header.recovery_base == self.last_good
+                    || (header.recovery_base.is_none() && self.rfi_at.is_none()
+                        && header.meta.frame_id == meta.frame_id.wrapping_add(1)))
+        })
+    }
+
+    // A burst of deltas must not push the only in-flight IDR or explicit
+    // repair out of the window. Already admitted packets can still finish.
+    fn protected_anchor(&self, previous: Option<VideoMetadata>) -> bool {
+        self.pending.front().is_some_and(|first| {
+            first.header.meta.flags & KEYFRAME != 0
+                || (first.header.recovery_base.is_some() && self.references(first.header, previous))
+        })
+    }
+
+    // A small P picture can finish ahead of a much larger IDR. Retain it
+    // only if every predecessor back to a known anchor is already in flight.
+    fn waiting_for_predecessor(&self, at: usize, previous: Option<VideoMetadata>) -> bool {
+        let mut next = self.pending[at].header;
+        for prior in self.pending.iter().take(at).rev() {
+            let header = prior.header;
+            if next.recovery_base.is_some()
+                || next.meta.frame_id != header.meta.frame_id.wrapping_add(1)
+                || !Self::compatible(header.meta, next.meta)
+            {
+                return false;
+            }
+            if header.meta.flags & KEYFRAME != 0 || self.references(header, previous) {
+                return true;
+            }
+            next = header;
+        }
+        false
+    }
+
+    fn confirm(&mut self, frame: PartialVideo, metrics: &mut Measurements) -> VideoFrame {
+        let id = frame.header.meta.frame_id;
+        self.retired = Some(id);
+        if self.rejected_delta.is_some_and(|old| !later(old, id)) {
+            self.rejected_delta = None;
+        }
+        self.last_good = Some(id);
+        self.rfi_at = None;
+        self.rfi_started_at = None;
+        self.rfi_last_good_attempts = 0;
+        self.rfi_idr_attempts = 0;
+        self.resume_due = None;
+        metrics.frames += 1;
+        metrics.last_video = Some(frame.header.meta);
+        frame.into_frame()
+    }
+
     // An IDR can be much larger than a predictive frame. Give the encoder
     // and pacer time to deliver it before requesting another full refresh.
     fn rfi_interval(&self, rtt: Duration) -> Duration {
@@ -1080,6 +1174,16 @@ impl Session {
         self.metrics.rtt = Some(rtt);
         self.control.update_rtt_sample(rtt);
         self.bulk.update_rtt_sample(rtt);
+    }
+
+    /// Receiver feedback for the *outgoing* video. Never reflect this value
+    /// in our inbound loss report, or treat a missing report as zero loss.
+    pub fn peer_video_loss(&self, now: Instant) -> Option<f64> {
+        let at = self.peer_loss_at?;
+        if now.saturating_duration_since(at) > TELEMETRY_INTERVAL * 3 {
+            return None;
+        }
+        self.peer_loss
     }
 
     pub fn fec_ratio(&self) -> f64 {
@@ -1452,9 +1556,10 @@ impl Session {
                     "invalid video loss report"
                 );
                 self.peer_loss = Some(ewma(
-                    self.peer_loss,
+                    self.peer_video_loss(now),
                     f64::from(read_u16(&payload, 2)) / 100.0,
                 ));
+                self.peer_loss_at = Some(now);
                 Ok(Received::Pending)
             }
             UdpChannel::KeyframeReq if payload.starts_with(RFI_TAG) => {
@@ -1484,8 +1589,22 @@ impl Session {
         {
             at
         } else {
+            let delta = header.meta.flags & KEYFRAME == 0 && header.recovery_base.is_none();
+            if delta && video.rejected_delta == Some(id) {
+                return Ok(Received::Pending);
+            }
+            if video.pending.len() == VIDEO_WINDOW && delta
+                && video.protected_anchor(self.metrics.last_video)
+            {
+                video.rejected_delta = Some(id);
+                self.queue_rfi(None, now)?;
+                return Ok(Received::Pending);
+            }
             if video.pending.len() == VIDEO_WINDOW {
                 let expired = video.pending.pop_front().expect("video window full");
+                if expired.complete() {
+                    self.metrics.reference_drops += 1;
+                }
                 let (missing, total) = expired.loss();
                 self.metrics.observe_loss(missing, total);
                 video.retired = Some(expired.header.meta.frame_id);
@@ -1525,68 +1644,69 @@ impl Session {
                 frame.detected = None;
             }
         }
-        if !frame
-            .blocks
-            .iter()
-            .all(|block| block.as_ref().is_some_and(|block| block.missing.is_some()))
-        {
+        if !frame.complete() {
             if rfi {
                 let last_good = video.last_good;
                 self.queue_rfi(last_good, now)?;
             }
             return Ok(Received::Pending);
         }
-        let mut frame = video.pending.remove(at).expect("completed frame exists");
+        let previous = self.metrics.last_video;
+        let keyframe = header.meta.flags & KEYFRAME != 0;
+        let decodable = keyframe || video.references(header, previous);
+        if !decodable && !rfi && video.waiting_for_predecessor(at, previous) {
+            // Preserve the older partial frame for FEC/NACK repair. No new
+            // timer, allocation or extension of the three-picture window.
+            return Ok(Received::Pending);
+        }
+        let frame = video.pending.remove(at).expect("completed frame exists");
         let (lost, total) = frame.loss();
         self.metrics.observe_loss(lost, total);
-        let mut data = Vec::with_capacity(header.len);
-        for (index, block) in frame.blocks.iter_mut().enumerate() {
-            let mut remaining = header.block_bytes(index);
-            let block = block.as_mut().expect("every block completed");
-            for shard in &mut block.shards[..block.k] {
-                let shard = shard.take().expect("all data recovered");
-                let take = shard.len().min(remaining);
-                data.extend(&shard[..take]);
-                remaining -= take;
-            }
+        if !decodable && at > 0 && video.protected_anchor(previous) {
+            video.rejected_delta = Some(id);
+            self.metrics.reference_drops += 1;
+            self.queue_rfi(None, now)?;
+            return Ok(Received::Pending);
         }
         video.pending.retain(|queued| {
             if !later(queued.header.meta.frame_id, id) {
                 let (missing, total) = queued.loss();
                 self.metrics.observe_loss(missing, total);
-                rfi = true;
+                if queued.complete() {
+                    self.metrics.reference_drops += 1;
+                }
                 false
             } else {
                 true
             }
         });
-        let last_good = video.last_good;
-        video.retired = Some(id);
-        let keyframe = header.meta.flags & KEYFRAME != 0;
-        let acknowledged_recovery = last_good.is_some() && header.recovery_base == last_good;
-        let requires_recovery = rfi
-            || video.rfi_at.is_some()
-            || last_good.is_none_or(|last| id.wrapping_sub(last) != 1);
-        if !keyframe && !acknowledged_recovery && requires_recovery {
-            self.queue_rfi(last_good, now)?;
-            // Give an initialized decoder the complete frame while recovery is
-            // in flight. Keep advertising only the last confirmed reference.
-            if last_good.is_none() {
-                return Ok(Received::Pending);
-            }
-        } else {
-            video.rfi_at = None;
-            video.rfi_started_at = None;
-            video.rfi_last_good_attempts = 0;
-            video.rfi_idr_attempts = 0;
-            video.last_good = Some(id);
+        if !decodable {
+            // A complete access unit may still refer to a missing picture.
+            // Never submit it to hardware, even while waiting for a repair.
+            video.retired = Some(id);
+            self.metrics.reference_drops += 1;
+            let base = video.last_good.filter(|_| {
+                previous.is_some_and(|meta| VideoState::compatible(meta, header.meta))
+                    && header.recovery_base.is_none()
+            });
+            self.queue_rfi(base, now)?;
+            return Ok(Received::Pending);
         }
-        self.metrics.frames += 1;
-        self.metrics.last_video = Some(header.meta);
-        Ok(Received::Video(VideoFrame {
-            metadata: header.meta,
-            bytes: data,
-        }))
+        Ok(Received::Video(video.confirm(frame, &mut self.metrics)))
+    }
+
+    /// After a video event, drain in order before reading the next datagram.
+    /// Otherwise a static desktop's last delta could wait forever for traffic.
+    pub fn take_ready_video(&mut self) -> Option<VideoFrame> {
+        let video = self.video.as_mut()?;
+        let next = video.pending.front()?;
+        if !next.complete() || !video.references(next.header, self.metrics.last_video) {
+            return None;
+        }
+        let frame = video.pending.pop_front()?;
+        let (lost, total) = frame.loss();
+        self.metrics.observe_loss(lost, total);
+        Some(video.confirm(frame, &mut self.metrics))
     }
 
     fn retransmit_video(&mut self, bytes: &[u8]) -> Result<()> {
@@ -1691,6 +1811,18 @@ impl Session {
         let mut rfi = false;
         let mut latest_retired = video.retired;
         video.pending.retain_mut(|frame| {
+            if frame.complete() {
+                // The earlier partial owns the repair timer. Drop the queued
+                // dependants with it if the repair budget has been exhausted.
+                if rfi || latest_retired.is_some_and(|id| !later(frame.header.meta.frame_id, id)) {
+                    let (missing, total) = frame.loss();
+                    self.metrics.observe_loss(missing, total);
+                    self.metrics.reference_drops += 1;
+                    latest_retired = Some(frame.header.meta.frame_id);
+                    return false;
+                }
+                return true;
+            }
             let silent = now.saturating_duration_since(frame.progress) >= first;
             let detected = frame.detected.or_else(|| silent.then_some(frame.progress));
             let Some(detected) = detected else {
@@ -1772,6 +1904,9 @@ impl Session {
                 deadline = deadline.min(due);
             }
             for frame in &video.pending {
+                if frame.complete() {
+                    continue;
+                }
                 let detected = frame.detected.unwrap_or(frame.progress);
                 let expires = detected + expire;
                 let at = if frame.nacks < MAX_NACKS {
@@ -1981,6 +2116,9 @@ impl Session {
                     if let Ok(received) = self.ingest(&message, Instant::now()) {
                         if !matches!(received, Received::Pending) {
                             on_event(RuntimeEvent::Message(received))?;
+                            while let Some(pic) = self.take_ready_video() {
+                                on_event(RuntimeEvent::Message(Received::Video(pic)))?;
+                            }
                         }
                     }
                 }
@@ -2083,6 +2221,147 @@ mod tests {
                 _ => panic!("expected RFI"),
             })
             .collect()
+    }
+
+    fn feed_video(client: &mut Session, packets: &[Vec<u8>], at: Instant) -> Vec<VideoFrame> {
+        let mut frames = Vec::new();
+        for bytes in packets {
+            if let Received::Video(frame) = client.receive_at(bytes, at).unwrap() {
+                frames.push(frame);
+                while let Some(next) = client.take_ready_video() {
+                    frames.push(next);
+                }
+            }
+        }
+        frames
+    }
+
+    #[test]
+    fn video_late_idr_releases_two_waiting_deltas_without_another_datagram() {
+        let (mut host, mut client) = make_pair();
+        let now = Instant::now();
+        let mut idr = mk_frame(u32::MAX, KEYFRAME);
+        idr.bytes.resize(7_000, 0x37);
+        let key = host.packetize_video(&idr).unwrap();
+        let p0 = mk_frame(0, 0);
+        let p1 = mk_frame(1, 0);
+        assert!(feed_video(&mut client, &key[..1], now).is_empty());
+        for pic in [&p0, &p1] {
+            assert!(feed_video(&mut client, &host.packetize_video(pic).unwrap(), now).is_empty());
+        }
+        assert_eq!(client.video.as_ref().unwrap().pending.len(), VIDEO_WINDOW);
+        assert_eq!(feed_video(&mut client, &key[1..], now), vec![idr, p0, p1]);
+        assert_eq!(client.metrics.rfi_sent, 0);
+        assert_eq!(client.metrics.reference_drops, 0);
+        assert!(client.take_ready_video().is_none());
+    }
+
+    #[test]
+    fn video_deltas_cannot_evict_a_repairable_keyframe() {
+        for gap in [true, false] {
+            let (mut host, mut client) = make_pair();
+            let now = Instant::now();
+            let mut key = mk_frame(1, KEYFRAME);
+            key.bytes.resize(8000, 5);
+            let packets = host.packetize_video(&key).unwrap();
+            feed_video(&mut client, &packets[..1], now);
+            for id in (if gap { 3 } else { 2 })..=8 {
+                let p = host.packetize_video(&mk_frame(id, 0)).unwrap();
+                assert!(feed_video(&mut client, &p, now).is_empty());
+                assert!(client.video.as_ref().unwrap().pending.len() <= VIDEO_WINDOW);
+            }
+            let out = feed_video(&mut client, &packets[1..], now);
+            assert_eq!(out[0], key);
+            assert_eq!(out.len(), if gap { 1 } else { 3 });
+            assert_eq!(client.metrics.rfi_sent, 1);
+        }
+    }
+
+    #[test]
+    fn video_missing_reference_requires_matching_repair_or_idr() {
+        let (mut host, mut client) = make_pair();
+        let now = Instant::now();
+        let idr = mk_frame(1, KEYFRAME);
+        assert_eq!(feed_video(&mut client, &host.packetize_video(&idr).unwrap(), now), vec![idr]);
+        for id in 3..=6 {
+            let packets = host.packetize_video(&mk_frame(id, 0)).unwrap();
+            assert!(feed_video(&mut client, &packets, now).is_empty());
+        }
+        let repair = drain_rfis(&mut client, &mut host, now);
+        assert_eq!(repair, vec![RfiRequest { last_good_frame_id: Some(1) }]);
+        let stale = RfiRequest { last_good_frame_id: Some(4) };
+        let packets = host.packetize_rfi_video(&mk_frame(7, 0), stale).unwrap();
+        assert!(feed_video(&mut client, &packets, now).is_empty());
+        let fixed = mk_frame(8, 0);
+        let packets = host.packetize_rfi_video(&fixed, repair[0]).unwrap();
+        assert_eq!(feed_video(&mut client, &packets, now), vec![fixed]);
+        let next = mk_frame(9, 0);
+        assert_eq!(feed_video(&mut client, &host.packetize_video(&next).unwrap(), now), vec![next]);
+        let t = client.poll_runtime(now + TELEMETRY_INTERVAL, 0, 0).unwrap().telemetry.unwrap();
+        assert_eq!(t.reference_drops, 5);
+        assert!(t.fps > 0.0 && t.fps <= 6.0);
+    }
+
+    #[test]
+    fn video_format_change_without_idr_cannot_use_previous_reference() {
+        for change in 0..3 {
+            let (mut host, mut client) = make_pair();
+            let now = Instant::now();
+            let key = host.packetize_video(&mk_frame(10, KEYFRAME)).unwrap();
+            feed_video(&mut client, &key, now);
+            let mut switched = mk_frame(11, 0);
+            match change {
+                0 => switched.metadata.codec = VideoCodecId::H264,
+                1 => switched.metadata.width = 1280,
+                _ => switched.metadata.flags = HDR10,
+            }
+            let packets = host.packetize_rfi_video(&switched, RfiRequest { last_good_frame_id: Some(10) }).unwrap();
+            assert!(feed_video(&mut client, &packets, now).is_empty());
+            assert_eq!(drain_rfis(&mut client, &mut host, now), vec![RfiRequest { last_good_frame_id: None }]);
+            switched.metadata.frame_id += 1;
+            switched.metadata.flags |= KEYFRAME;
+            let packets = host.packetize_video(&switched).unwrap();
+            assert_eq!(feed_video(&mut client, &packets, now), vec![switched]);
+        }
+    }
+
+    #[test]
+    fn video_expired_anchor_removes_dependants_and_new_idr_supersedes_backlog() {
+        for expire in [true, false] {
+            let (mut host, mut client) = make_pair();
+            let now = Instant::now();
+            let mut first = mk_frame(1, KEYFRAME);
+            first.bytes.resize(5000, 42);
+            let key = host.packetize_video(&first).unwrap();
+            feed_video(&mut client, &key[..1], now);
+            let second = host.packetize_video(&mk_frame(2, 0)).unwrap();
+            assert!(feed_video(&mut client, &second, now).is_empty());
+            if expire {
+                client.poll_runtime(now + Duration::from_millis(75), 0, 0).unwrap();
+                assert!(client.video.as_ref().unwrap().pending.is_empty());
+            }
+            let fresh = mk_frame(3, KEYFRAME);
+            let packets = host.packetize_video(&fresh).unwrap();
+            assert_eq!(feed_video(&mut client, &packets, now + Duration::from_millis(80)), vec![fresh]);
+            assert!(feed_video(&mut client, &key[1..], now + Duration::from_millis(85)).is_empty());
+            assert_eq!(client.metrics.reference_drops, 1);
+        }
+    }
+
+    #[test]
+    fn video_sender_uses_receiver_loss_without_echo_or_stale_path_feedback() {
+        let (mut host, mut client) = make_pair();
+        let now = Instant::now() + TELEMETRY_INTERVAL;
+        assert_eq!(host.peer_video_loss(now), None);
+        client.metrics.observe_loss(3, 16);
+        for packet in client.poll_runtime(now, 0, 0).unwrap().datagrams {
+            host.ingest(&packet.bytes, now).unwrap();
+        }
+        assert_eq!(host.peer_video_loss(now), Some(18.75));
+        assert_eq!(host.poll_runtime(now, 0, 0).unwrap().telemetry.unwrap().loss_pct, None);
+        assert_eq!(host.peer_video_loss(now + Duration::from_secs(2)), None);
+        host.path_changed_at(Route::Wan, now);
+        assert_eq!(host.peer_video_loss(now), None);
     }
 
     #[test]

@@ -1327,6 +1327,11 @@ struct ControlCenterOverlay: View {
                     Text("丢包与纠错：丢包 \(String(format: "%.1f", session.stats.lossPct))% · FEC 恢复 \(session.stats.fecRecovered) 包 · 重传 \(session.stats.nackRetransmits) 次")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.68))
+                    if session.stats.referenceDrops > 0 {
+                        Text("缺少参考帧，已拦截 \(session.stats.referenceDrops) 帧")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
                     if !session.routeProbeLog.isEmpty {
                         Button("复制脱敏诊断") {
                             session.copyLocalDiagnostic()

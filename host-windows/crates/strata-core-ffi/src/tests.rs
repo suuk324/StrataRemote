@@ -376,7 +376,25 @@ fn offline_lan_end_to_end_ffi_media_cursor_telemetry_and_uplink() {
                 },
                 bytes: vec![0, 0, 0, 1, 0x40, 0x01, 0xAA, 0xBB],
             };
-            for pkt in est.session.packetize_video(&video).unwrap() {
+            // Exercise the actual mobile callback path. A small delta
+            // overtakes the IDR tail; a later delta misses its reference.
+            let mut anchor = video.clone();
+            anchor.bytes.resize(4_200, 0x37);
+            let packets = est.session.packetize_video(&anchor).unwrap();
+            host_sock.send_to(&packets[0], est.remote_addr).await.unwrap();
+            let mut delta = video.clone();
+            delta.metadata.flags &= !KEYFRAME;
+            delta.metadata.frame_id = 2;
+            delta.metadata.pts_us += 1;
+            for pkt in est.session.packetize_video(&delta).unwrap() {
+                host_sock.send_to(&pkt, est.remote_addr).await.unwrap();
+            }
+            for pkt in packets.iter().skip(1) {
+                host_sock.send_to(pkt, est.remote_addr).await.unwrap();
+            }
+            delta.metadata.frame_id = 4;
+            delta.metadata.pts_us += 2;
+            for pkt in est.session.packetize_video(&delta).unwrap() {
                 host_sock.send_to(&pkt, est.remote_addr).await.unwrap();
             }
 
@@ -441,7 +459,7 @@ fn offline_lan_end_to_end_ffi_media_cursor_telemetry_and_uplink() {
                                     got_mic = true;
                                 }
                             }
-                            Received::Rfi(_) => got_rfi = true,
+                            Received::Rfi(req) if req.last_good_frame_id == Some(1) => got_rfi = true,
                             Received::Reliable(ReliableStream::Control, msgs) => {
                                 for m in msgs {
                                     if String::from_utf8_lossy(&m).contains("sources") {
@@ -538,7 +556,8 @@ fn offline_lan_end_to_end_ffi_media_cursor_telemetry_and_uplink() {
 
     // Verify B2 video flags
     let videos = cap.videos.lock().unwrap();
-    assert!(!videos.is_empty());
+    assert_eq!(videos.len(), 2);
+    assert_eq!(videos[1].3, 99_887_767);
     let (_, flags, codec, pts, w, h) = videos[0];
     assert_eq!(
         flags,
@@ -568,6 +587,7 @@ fn offline_lan_end_to_end_ffi_media_cursor_telemetry_and_uplink() {
     assert!(!states.iter().any(|s| s["route"] == "usb"));
     assert_eq!(telems[0]["codec"], "hevc_10bit_hdr");
     assert_eq!(telems[0]["resolution"], "2560x1440");
+    assert_eq!(telems[0]["reference_drops"], 1);
 
     // Verify Stream 1/2 Control JSON forwarding
     assert!(!cap.json_events(EVENT_CONTROL).is_empty());

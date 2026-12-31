@@ -304,6 +304,9 @@ impl ActiveTransport {
     }
 
     async fn recv_session(&mut self, session: &mut Session) -> Result<TransportEvent> {
+        if let Some(frame) = session.take_ready_video() {
+            return Ok(TransportEvent::Session(Received::Video(frame)));
+        }
         match self {
             Self::Offline {
                 udp,
@@ -624,6 +627,7 @@ pub fn telemetry_json(
         "fec_recovered": t.fec_recovered,
         "nack_retransmits": t.nack_sent,
         "rfi_sent": t.rfi_sent,
+        "reference_drops": t.reference_drops,
         "codec": codec,
         "resolution": resolution,
         "upgrading": upgrading,

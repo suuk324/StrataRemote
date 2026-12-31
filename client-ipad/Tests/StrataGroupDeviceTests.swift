@@ -71,6 +71,16 @@ final class StrataGroupDeviceTests: XCTestCase {
         XCTAssertNil(assembler.push(id: "img2", index: 2, total: 2, dataB64: part0))
     }
 
+    func testVideoReferenceDropsUseIndependentCumulativeCounter() throws {
+        let data = Data("""
+        {"route":"P2P","route_kind":"p2p","fps":8,"bitrate_kbps":1200,"fec_recovered":3,
+         "rfi_sent":2,"reference_drops":4294967300,"codec":"hevc","resolution":"1920x1080","upgrading":false}
+        """.utf8)
+        let snapshot = try JSONDecoder().decode(StrataV5TelemetrySnapshot.self, from: data)
+        XCTAssertEqual(snapshot.referenceDrops, 4_294_967_300)
+        XCTAssertEqual(snapshot.rfiSent, 2)
+    }
+
     func testDecodesV5MergedDeviceTelemetryAndDiagReport() throws {
         let devJson = Data("""
         [{"device_id":"win1","device_code":"987654321","host_name":"Studio","os":"Windows",
@@ -93,6 +103,7 @@ final class StrataGroupDeviceTests: XCTestCase {
         let telem = try JSONDecoder().decode(StrataV5TelemetrySnapshot.self, from: telemJson)
         XCTAssertEqual(telem.routeKind, "5g_punch")
         XCTAssertEqual(telem.fecRecovered, 3)
+        XCTAssertNil(telem.referenceDrops)
 
         let diagJson = Data("""
         {"summary_zh":"检测为对称型 NAT（Symmetric）","nat_mapping":"symmetric","port_stride":4,
