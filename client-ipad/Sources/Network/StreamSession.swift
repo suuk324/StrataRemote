@@ -1277,7 +1277,7 @@ final class LumaStreamSession: ObservableObject {
         if let snap = videoTelemetry, let request = targetStreamReq, !snap.upgrading {
             let action = videoPolicy.sample(at: CACurrentMediaTime(), repairs: snap.rfiSent ?? 0,
                                             drops: snap.referenceDrops ?? 0, loss: snap.lossPct ?? 0,
-                                            rates: rates, request: request)
+                                            rates: rates, request: request, nacks: snap.nackRetransmits ?? 0)
             applyVideoRecovery(action, decoder: false)
         }
         DispatchQueue.main.async {

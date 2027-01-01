@@ -74,6 +74,36 @@ final class VideoRecoveryPolicyTests: XCTestCase {
         XCTAssertEqual(sample(&p, 16, req), .refresh)
     }
 
+    // One-second windows from the in-memory v5 fixture, including a
+    // rate-limited repair interval (1080p) and no complete pictures (720p).
+    func testSevereLossReplays() {
+        func replay(_ request: StartStreamRequest, _ repairs: [UInt64], _ drops: [UInt64],
+                    _ nacks: [UInt64], _ received: [Int]) -> VideoRecoveryPolicy.Action {
+            var p = VideoRecoveryPolicy()
+            var action = VideoRecoveryPolicy.Action.none
+            for t in repairs.indices {
+                let n = received[t]
+                let rates = FrameRates(received: n, decoded: n, submitted: n, decodeMs: nil)
+                action = p.sample(at: Double(t), repairs: repairs[t], drops: drops[t], loss: 18,
+                                  rates: rates, request: request, nacks: nacks[t])
+            }
+            return action
+        }
+        let rfi: [UInt64] = [0, 3, 4, 5, 5, 6]
+        let blocked: [UInt64] = [0, 15, 25, 37, 49, 60]
+        let nack: [UInt64] = [0, 35, 84, 132, 180, 227]
+        let frames = [55, 5, 0, 0, 0, 0]
+        XCTAssertEqual(replay(profile(), rfi, blocked, nack, frames),
+                       .reduce(.init(width: 1280, height: 720, fps: 30, kbps: 1800)))
+        let saver = profile("h264", width: 1280, height: 720, fps: 30)
+        XCTAssertEqual(replay(saver, [0, 2, 3, 4, 5, 6], [0, 0, 0, 0, 0, 0],
+                              [0, 24, 52, 81, 110, 139], [26, 4, 0, 0, 0, 0]),
+                       .reduce(.init(width: 960, height: 540, fps: 24, kbps: 1600)))
+        XCTAssertEqual(replay(profile(), [0, 3, 4, 4, 4, 5], blocked, nack, frames), .none)
+        XCTAssertEqual(replay(profile(), rfi, blocked, [0, 35, 84, 132, 132, 227], frames), .none)
+        XCTAssertEqual(replay(profile(), [0, 0, 0, 0, 0, 0], blocked, nack, frames), .none)
+    }
+
     func testSaverNeverEnlargesExistingPictureOrBitrate() {
         var p = VideoRecoveryPolicy()
         let saver = profile("h264", width: 854, height: 480, fps: 30, kbps: 900)

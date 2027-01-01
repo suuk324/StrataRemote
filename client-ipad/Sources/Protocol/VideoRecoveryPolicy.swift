@@ -11,7 +11,8 @@ struct VideoRecoveryPolicy {
         case none, refresh, reduce(Limit)
     }
 
-    private var last: (time: Double, repairs: UInt64, drops: UInt64)?
+    private var last: (time: Double, repairs: UInt64, drops: UInt64, nacks: UInt64)?
+    private var previousRepair = false
     private var streak = 0
     private var refreshed = false
     private var stage = 0
@@ -26,6 +27,7 @@ struct VideoRecoveryPolicy {
 
     mutating func interrupt() {
         last = nil
+        previousRepair = false
         streak = 0
         refreshed = false
         failures.removeAll()
@@ -61,13 +63,26 @@ struct VideoRecoveryPolicy {
     }
 
     mutating func sample(at time: Double, repairs: UInt64, drops: UInt64, loss: Double,
-                         rates: FrameRates?, request: StartStreamRequest) -> Action {
+                         rates: FrameRates?, request: StartStreamRequest, nacks: UInt64 = 0) -> Action {
         let previous = last
-        last = (time, repairs, drops)
+        last = (time, repairs, drops, nacks)
+        let canBridge = previousRepair && streak > 0
+        previousRepair = false
         guard let previous, let rates, (0.5...2).contains(time - previous.time),
-              time >= settleUntil, repairs > previous.repairs, drops >= previous.drops,
-              drops > previous.drops || (rates.received > 0 && (8...100).contains(loss)),
+              time >= settleUntil, repairs >= previous.repairs, drops >= previous.drops,
+              nacks >= previous.nacks,
               rates.submitted <= min(15, max(8, Int(request.fps) / 4)) else {
+            streak = 0
+            return .none
+        }
+        // Missing shards can prevent a whole picture from reaching the decoder.
+        // Bridge at most one rate-limited RFI interval with independent evidence.
+        let blocked = drops > previous.drops
+        let highLoss = (8...100).contains(loss)
+        let missing = nacks > previous.nacks && highLoss
+        previousRepair = repairs > previous.repairs
+        guard (previousRepair && (blocked || missing || (rates.received > 0 && highLoss))) ||
+              (canBridge && blocked && missing) else {
             streak = 0
             return .none
         }
