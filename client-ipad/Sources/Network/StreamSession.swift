@@ -252,8 +252,20 @@ final class LumaStreamSession: ObservableObject {
 
     private let decodeMetricsLock = NSLock()
     private var frameWindow = FrameRateWindow(generation: 0, start: 0)
+    // Both the periodic sample and telemetry updates execute on netQueue.
+    private var videoPolicy = VideoRecoveryPolicy()
+    private var videoTelemetry: StrataV5TelemetrySnapshot?
 
     init() {
+        videoDecoder.onHevcFailure = { [weak self] generation in
+            self?.netQueue.async { [weak self] in
+                guard let self, self.connectionGeneration == generation, self.connected,
+                      self.videoPresentationActive, !self.isHeadlessSession, !self.recoveringVideo,
+                      !self.userRequestedDisconnect, let request = self.targetStreamReq else { return }
+                let action = self.videoPolicy.decoderFailed(at: CACurrentMediaTime(), request: request)
+                self.applyVideoRecovery(action, decoder: true)
+            }
+        }
         videoDecoder.onDecodeError = { [weak self] in
             guard let self else { return }
             let generation = self.connectionGeneration
@@ -625,6 +637,8 @@ final class LumaStreamSession: ObservableObject {
     private func teardownTransportOnNetQueue() {
         // Invalidate in-flight media and permission callbacks before releasing the bridge.
         connectionGeneration &+= 1
+        videoPolicy = VideoRecoveryPolicy()
+        videoTelemetry = nil
         resetFrameWindow()
         stopTimers()
         disconnectWork?.cancel()
@@ -862,6 +876,8 @@ final class LumaStreamSession: ObservableObject {
             guard !userRequestedDisconnect else { return }
             reconnectAttemptCount += 1
             recoveringVideo = true
+            videoPolicy.interrupt()
+            videoTelemetry = nil
             suspendDesktopInput()
             waitFirstFrameWork?.cancel()
             audioPlayer.resetForNewSession()
@@ -953,6 +969,7 @@ final class LumaStreamSession: ObservableObject {
     }
 
     private func handleTelemetrySnapshot(_ snap: StrataV5TelemetrySnapshot) {
+        videoTelemetry = snap
         audioPlayer.updateNetworkJitterMs(snap.jitterMs ?? 0)
         let generation = connectionGeneration
         DispatchQueue.main.async {
@@ -1257,6 +1274,12 @@ final class LumaStreamSession: ObservableObject {
         let rates = frameWindow.sample(at: CACurrentMediaTime())
         let received = frameWindow.sawVideo
         decodeMetricsLock.unlock()
+        if let snap = videoTelemetry, let request = targetStreamReq, !snap.upgrading {
+            let action = videoPolicy.sample(at: CACurrentMediaTime(), repairs: snap.rfiSent ?? 0,
+                                            drops: snap.referenceDrops ?? 0, loss: snap.lossPct ?? 0,
+                                            rates: rates, request: request)
+            applyVideoRecovery(action, decoder: false)
+        }
         DispatchQueue.main.async {
             guard self.connectionGeneration == generation else { return }
             var snapshot = self.stats
@@ -1264,6 +1287,22 @@ final class LumaStreamSession: ObservableObject {
             snapshot.rates = rates
             snapshot.receivedVideo = received
             self.stats = snapshot
+        }
+    }
+
+    private func applyVideoRecovery(_ action: VideoRecoveryPolicy.Action, decoder: Bool) {
+        switch action {
+        case .none: return
+        case .refresh:
+            scheduleDecodeRecovery()
+        case .reduce(let limit):
+            sendQualityPayload(bitrateKbps: limit.kbps, fullRange: false, hdr10: false,
+                               yuv444: false, width: limit.width, height: limit.height,
+                               fps: limit.fps, codec: "h264", scenePreset: nil)
+            publishForCurrentConnection {
+                let reason = decoder ? "HEVC 解码反复失败" : "网络持续丢帧"
+                self.latestHostNotice = "\(reason)，已请求 H.264，最高 \(limit.width)×\(limit.height)"
+            }
         }
     }
 
@@ -1285,6 +1324,8 @@ final class LumaStreamSession: ObservableObject {
 
     private func handlePresentationChange(_ change: DesktopPresentation.Change) {
         guard change != .unchanged, !isHeadlessSession, !userRequestedDisconnect else { return }
+        videoPolicy.interrupt()
+        videoTelemetry = nil
         firstFrameWait.requireNewPresentation(at: CACurrentMediaTime())
         if change == .suspended {
             suspendDesktopInput()
@@ -1448,6 +1489,7 @@ final class LumaStreamSession: ObservableObject {
     }
 
     private func applyScenePresetLocked(_ preset: String) {
+        videoPolicy.selectManualQuality()
         let updated: (codec: String, fps: UInt32, bps: UInt32, yuv444: Bool, hdr10: Bool, fullRange: Bool, w: UInt32, h: UInt32)
         switch preset {
         case "office_444":
@@ -1484,6 +1526,7 @@ final class LumaStreamSession: ObservableObject {
     ) {
         netQueue.async { [weak self] in
             guard let self, self.connected else { return }
+            self.videoPolicy.selectManualQuality()
             let cur = self.targetStreamReq
             let nextBps = bitrateKbps ?? cur?.bitrateKbps ?? 15_000
             let nextFps = fps ?? cur?.fps ?? 60
@@ -1526,6 +1569,7 @@ final class LumaStreamSession: ObservableObject {
     func updateColorMode(hdr10: Bool, yuv444: Bool) {
         netQueue.async { [weak self] in
             guard let self, self.connected else { return }
+            self.videoPolicy.selectManualQuality()
             self.applyColorModeOnNetQueue(hdr10: hdr10, yuv444: yuv444)
         }
     }
@@ -1611,7 +1655,7 @@ final class LumaStreamSession: ObservableObject {
         ]
         bridge?.send(payload, stream: 1, control: true)
 
-        DispatchQueue.main.async {
+        publishForCurrentConnection {
             self.activeScenePreset = scenePreset
             self.actualCodec = resolvedCodec
             self.actualYuv444 = resolvedYuv

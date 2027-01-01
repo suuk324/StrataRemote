@@ -38,6 +38,8 @@ final class HardwareVideoDecoder {
     }
     var onSampleBuffer: ((CMSampleBuffer, Bool) -> Void)?
     var onDecodeError: (() -> Void)?
+    // Called only for VideoToolbox failures, never for parameter or IDR waits.
+    var onHevcFailure: ((UInt64) -> Void)?
     var onYuv444Fallback: (() -> Void)?
 
     private let decodeQueue = DispatchQueue(label: "com.lumadesk.vtdecode", qos: .userInteractive)
@@ -153,7 +155,13 @@ final class HardwareVideoDecoder {
         }
     }
 
+    private func noteCodecFailure() {
+        guard let input = inputFormat, input.codec == .hevc, !input.yuv444, !input.hdr10 else { return }
+        onHevcFailure?(input.connection)
+    }
+
     private func handleDecodeFailure() {
+        noteCodecFailure()
         needsKeyframe = true
         os_unfair_lock_lock(stateLock)
         consecutiveDecodeErrors += 1
@@ -365,7 +373,10 @@ final class HardwareVideoDecoder {
         }
         if session == nil { createInlineDecoder(formatDesc: formatDesc) }
         guard let session = session else {
-            if isIdrFrame { requestKeyframeForRecovery() }
+            if isIdrFrame {
+                noteCodecFailure()
+                requestKeyframeForRecovery()
+            }
             return
         }
         needsKeyframe = false
@@ -537,8 +548,9 @@ final class HardwareVideoDecoder {
             outputCallback: nil,
             decompressionSessionOut: &newSession
         )
-        // Graceful fallback if an older Apple chip prefers native system-selected pixel format for 4:4:4
-        if createStatus != noErr && activeYuv444 {
+        // Some decoders accept the bitstream but reject the requested output
+        // layout. Inspect the actual pixel format before sampling Metal planes.
+        if createStatus != noErr || newSession == nil {
             let fallbackAttrs: [String: Any] = [
                 kCVPixelBufferMetalCompatibilityKey as String: true
             ]
@@ -551,7 +563,7 @@ final class HardwareVideoDecoder {
                 decompressionSessionOut: &newSession
             )
             // If native 4:4:4 decompression is still unsupported on this device, safely fall back to 4:2:0
-            if createStatus != noErr {
+            if activeYuv444 && (createStatus != noErr || newSession == nil) {
                 let yuv420Fmt: OSType = activeFullRange
                     ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                     : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
