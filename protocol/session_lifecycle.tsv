@@ -1,0 +1,44 @@
+# Transport transitions. Columns are state, event, next state, effect.
+# One instance per live session. Replacement starts at connecting.
+# "closed" is a transport notice. "finish" is authoritative teardown (including ACK or timeout).
+# A route update never completes recovery. Desktop input still requires a fresh picture and permission.
+connecting	progress	connecting	progress
+connecting	ready	online	opened
+connecting	route	connecting	ignore
+connecting	interrupt	connecting	ignore
+connecting	close	closing	closing
+connecting	closed	ended	ended
+connecting	finish	ended	ended
+connecting	unknown	connecting	ignore
+online	progress	online	ignore
+online	ready	online	route
+online	route	online	route
+online	interrupt	recovering	paused
+online	close	closing	closing
+online	closed	ended	ended
+online	finish	ended	ended
+online	unknown	online	ignore
+recovering	progress	recovering	ignore
+recovering	ready	online	resumed
+recovering	route	recovering	ignore
+recovering	interrupt	recovering	ignore
+recovering	close	closing	closing
+recovering	closed	ended	ended
+recovering	finish	ended	ended
+recovering	unknown	recovering	ignore
+closing	progress	closing	ignore
+closing	ready	closing	ignore
+closing	route	closing	ignore
+closing	interrupt	closing	ignore
+closing	close	closing	ignore
+closing	closed	closing	ignore
+closing	finish	ended	ended
+closing	unknown	closing	ignore
+ended	progress	ended	ignore
+ended	ready	ended	ignore
+ended	route	ended	ignore
+ended	interrupt	ended	ignore
+ended	close	ended	ignore
+ended	closed	ended	ignore
+ended	finish	ended	ignore
+ended	unknown	ended	ignore
