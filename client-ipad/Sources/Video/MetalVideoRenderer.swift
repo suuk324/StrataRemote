@@ -547,14 +547,10 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         }
 
         let pixFmt = CVPixelBufferGetPixelFormatType(pb)
-        let is10Bit = (pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-            || pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            || pixFmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
-            || pixFmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange)
+        let layout = DecodedPlaneLayout(pixelFormat: pixFmt)
+        let is10Bit = layout?.tenBit == true
         let yFormat: MTLPixelFormat = is10Bit ? .r16Unorm : .r8Unorm
-        let planeCount = CVPixelBufferGetPlaneCount(pb)
-        let planar = planeCount == 3
-        let uvFormat: MTLPixelFormat = planar ? yFormat : (is10Bit ? .rg16Unorm : .rg8Unorm)
+        let uvFormat: MTLPixelFormat = is10Bit ? .rg16Unorm : .rg8Unorm
 
         func makeTexture(plane: Int, format: MTLPixelFormat) -> CVMetalTexture? {
             var texture: CVMetalTexture?
@@ -568,17 +564,17 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
         let videoTextures: (y: MTLTexture, uv: MTLTexture, cr: MTLTexture)
         let useRGB: Bool
-        if (planeCount == 2 || planar),
+        // The fallback decoder may choose a packed, planar or unfamiliar
+        // format. Let Core Image interpret those buffers using their metadata.
+        if let layout, layout.accepts(pb),
            let yCvTex = makeTexture(plane: 0, format: yFormat),
            let uvCvTex = makeTexture(plane: 1, format: uvFormat),
-           let crCvTex = planar ? makeTexture(plane: 2, format: yFormat) : yCvTex,
            let yTex = CVMetalTextureGetTexture(yCvTex),
-           let uvTex = CVMetalTextureGetTexture(uvCvTex),
-           let crTex = CVMetalTextureGetTexture(crCvTex) {
-            videoTextures = (yTex, uvTex, crTex)
+           let uvTex = CVMetalTextureGetTexture(uvCvTex) {
+            videoTextures = (yTex, uvTex, yTex)
             useRGB = false
             // The wrappers own the IOSurface-backed textures until the GPU is done.
-            cmdBuf.addCompletedHandler { _ in withExtendedLifetime((yCvTex, uvCvTex, crCvTex)) {} }
+            cmdBuf.addCompletedHandler { _ in withExtendedLifetime((pb, yCvTex, uvCvTex)) {} }
         } else {
             guard let rgb = convertedVideoTexture(pb, commandBuffer: cmdBuf) else { return }
             videoTextures = (rgb, rgb, rgb)
@@ -633,7 +629,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             fullRange: fullRange ? 1 : 0,
             isHdr10: hdr10 ? 1 : 0,
             edrHeadroom: edrHeadroom,
-            chromaFlags: (is10Bit ? 1 : 0) | (planar ? 2 : 0) | (useRGB ? 4 : 0)
+            chromaFlags: (is10Bit ? 1 : 0) | (useRGB ? 4 : 0)
         )
 
         guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else {
@@ -709,5 +705,38 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             && drawnGeneration == videoGeneration && submissions.commit(drawnImage)
         lock.unlock()
         if isNewImage, let drawnGeneration { onVideoSubmitted?(drawnGeneration) }
+    }
+}
+
+extension DecodedPlaneLayout {
+    init?(pixelFormat: OSType) {
+        switch pixelFormat {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+            self.init(fullRange: true, tenBit: false, is444: false)
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+            self.init(fullRange: false, tenBit: false, is444: false)
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+            self.init(fullRange: true, tenBit: true, is444: false)
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+            self.init(fullRange: false, tenBit: true, is444: false)
+        case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
+            self.init(fullRange: true, tenBit: false, is444: true)
+        case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
+            self.init(fullRange: false, tenBit: false, is444: true)
+        case kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
+            self.init(fullRange: true, tenBit: true, is444: true)
+        case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
+            self.init(fullRange: false, tenBit: true, is444: true)
+        default:
+            return nil
+        }
+    }
+
+    func accepts(_ pb: CVPixelBuffer) -> Bool {
+        accepts(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb),
+                planes: CVPixelBufferGetPlaneCount(pb)) { index in
+            (CVPixelBufferGetWidthOfPlane(pb, index), CVPixelBufferGetHeightOfPlane(pb, index),
+             CVPixelBufferGetBytesPerRowOfPlane(pb, index))
+        }
     }
 }

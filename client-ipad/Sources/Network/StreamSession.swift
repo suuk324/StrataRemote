@@ -706,16 +706,18 @@ final class LumaStreamSession: ObservableObject {
     private func handleMediaMessage(_ message: StrataCoreBridge.Message, generation: UInt64) {
         guard generation == connectionGeneration else { return }
         switch message {
-        case .video(let data, let flags, let codec, _, _, _):
+        case .video(let data, let flags, let codec, _, let width, let height):
             guard !isHeadlessSession else { return }
             recordFrameEvent(.received, generation: generation)
-            let vCodec: VideoCodecId = (codec == 1) ? .h264 : .hevc
+            guard let vCodec = VideoCodecId(rawValue: codec) else { return }
             let isFullRange = (flags & 0x02) != 0
             let isHdr10 = (flags & 0x04) != 0
             let isYuv444 = (flags & 0x08) != 0
             videoDecoder.decodeAnnexB(
                 data,
                 codec: vCodec,
+                width: width,
+                height: height,
                 isFullRange: isFullRange,
                 isHdr10: isHdr10,
                 isYuv444: isYuv444,

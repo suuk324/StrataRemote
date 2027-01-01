@@ -14,7 +14,7 @@ import VideoToolbox
 final class HardwareVideoDecoder {
     private var session: VTDecompressionSession?
     private var formatDesc: CMVideoFormatDescription?
-    private var activeCodec: VideoCodecId?
+    private var inputFormat: DecoderInputFormat?
     private var activeFullRange: Bool = true
     private var activeHdr10: Bool = false
     private var activeYuv444: Bool = false
@@ -167,6 +167,7 @@ final class HardwareVideoDecoder {
         decodeQueue.async { [weak self] in
             self?.resetInlineDecoder()
             self?.formatDesc = nil
+            self?.inputFormat = nil
             self?.cachedVps = nil
             self?.cachedSps = nil
             self?.cachedPps = nil
@@ -176,6 +177,8 @@ final class HardwareVideoDecoder {
     func decodeAnnexB(
         _ data: Data,
         codec: VideoCodecId,
+        width: UInt32,
+        height: UInt32,
         isFullRange: Bool = true,
         isHdr10: Bool = false,
         isYuv444: Bool = false,
@@ -185,6 +188,8 @@ final class HardwareVideoDecoder {
             self?.decodeSync(
                 data,
                 codec: codec,
+                width: width,
+                height: height,
                 isFullRange: isFullRange,
                 isHdr10: isHdr10,
                 isYuv444: isYuv444,
@@ -196,21 +201,25 @@ final class HardwareVideoDecoder {
     private func decodeSync(
         _ data: Data,
         codec: VideoCodecId,
+        width: UInt32,
+        height: UInt32,
         isFullRange: Bool,
         isHdr10: Bool,
         isYuv444: Bool,
         connectionGeneration: UInt64
     ) {
         let t0 = CACurrentMediaTime()
-        if activeCodec != codec || activeFullRange != isFullRange || activeHdr10 != isHdr10 || activeYuv444 != isYuv444 {
+        let nextFormat = DecoderInputFormat(
+            codec: codec, width: width, height: height, fullRange: isFullRange,
+            hdr10: isHdr10, yuv444: isYuv444, connection: connectionGeneration
+        )
+        if inputFormat != nextFormat {
             resetInlineDecoder()
             formatDesc = nil
-            if activeCodec != codec {
-                cachedVps = nil
-                cachedSps = nil
-                cachedPps = nil
-            }
-            activeCodec = codec
+            cachedVps = nil
+            cachedSps = nil
+            cachedPps = nil
+            inputFormat = nextFormat
             activeFullRange = isFullRange
             activeHdr10 = isHdr10
             activeYuv444 = isYuv444
@@ -252,10 +261,13 @@ final class HardwareVideoDecoder {
             }
         }
 
-        if paramChanged || formatDesc == nil {
+        if paramChanged {
             resetInlineDecoder()
-            updateFormatDescription(codec: codec)
+            // If VideoToolbox rejects the new parameters, never decode the
+            // picture with the previous description or forward it to PiP.
+            formatDesc = nil
         }
+        if formatDesc == nil { updateFormatDescription(codec: codec) }
 
         guard let formatDesc = formatDesc, !vclNalus.isEmpty else {
             if !vclNalus.isEmpty && needsKeyframe {
@@ -368,6 +380,13 @@ final class HardwareVideoDecoder {
         ) { [weak self] status, _, imageBuffer, _, _ in
             guard let self = self else { return }
             if status == noErr, let pb = imageBuffer {
+                let layout = DecodedPlaneLayout(pixelFormat: CVPixelBufferGetPixelFormatType(pb))
+                if let layout, !layout.accepts(pb) {
+                    self.decodeQueue.async { [weak self] in
+                        self?.recoverInlineDecoder(generation: generation)
+                    }
+                    return
+                }
                 let now = CACurrentMediaTime()
                 os_unfair_lock_lock(self.stateLock)
                 let valid = (self.decoderGeneration == generation && !self.inlineDecodingSuspended)
@@ -383,7 +402,8 @@ final class HardwareVideoDecoder {
                 os_unfair_lock_unlock(self.stateLock)
                 if let frameCallback {
                     let ms = (now - t0) * 1000.0
-                    frameCallback(pb, ms, fullRangeCopy, hdr10Copy, connectionGeneration)
+                    frameCallback(pb, ms, layout?.fullRange ?? fullRangeCopy,
+                                  hdr10Copy && layout?.tenBit == true, connectionGeneration)
                 }
                 return
             }
