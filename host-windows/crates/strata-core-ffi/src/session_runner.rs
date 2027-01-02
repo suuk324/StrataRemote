@@ -887,6 +887,7 @@ async fn run_v5_session_inner(
         cancel = wait_for_cancel(cmd_rx) => return Ok(cancel.message().into()),
         res = establish_session(opts, group_ctx, &profile, sink, false) => res?,
     };
+    let mut video_ingress = strata_core::v5::video::VideoIngress::default();
     let mut last_codec_flags = 0u32;
     let mut upgrade_gate: PendingUpgradeGate<DirectPath> = PendingUpgradeGate::default();
     let mut last_peer_rx = std::time::Instant::now();
@@ -1040,6 +1041,7 @@ async fn run_v5_session_inner(
                             est.session.queue_reliable(ReliableStream::Control, br#"{"type":"sources"}"#);
                         }
                         audio_reorder.reset();
+                        video_ingress = Default::default();
                         upgrade_gate = PendingUpgradeGate::default();
                         last_peer_rx = std::time::Instant::now();
                         est.session.queue_reliable(ReliableStream::Control, br#"{"type":"keyframe"}"#);
@@ -1057,6 +1059,9 @@ async fn run_v5_session_inner(
                         last_peer_rx = std::time::Instant::now().max(est.session.last_rx_at());
                         match received {
                             Received::Video(frame) => {
+                                let Some(frame) = video_ingress.receive(
+                                    &mut est.session, frame, std::time::Instant::now(),
+                                ) else { continue };
                                 let f = u32::from(frame.metadata.flags);
                                 last_codec_flags =
                                     f & u32::from(FULL_RANGE | HDR10 | YUV444);

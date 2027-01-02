@@ -19,9 +19,10 @@ final class HardwareVideoDecoder {
     private var activeHdr10: Bool = false
     private var activeYuv444: Bool = false
 
-    private var cachedVps: Data?
-    private var cachedSps: Data?
-    private var cachedPps: Data?
+    private var parameters: VideoAccessUnit.Headers?
+    private var needsSampleSync = true
+    private let inboxLock = NSLock()
+    private var inbox = VideoDecodeInbox()
 
     private var _onDecodedFrame: ((CVPixelBuffer, Double, Bool, Bool, UInt64) -> Void)?
     var onDecodedFrame: ((CVPixelBuffer, Double, Bool, Bool, UInt64) -> Void)? {
@@ -37,7 +38,7 @@ final class HardwareVideoDecoder {
         }
     }
     var onSampleBuffer: ((CMSampleBuffer, Bool) -> Void)?
-    var onDecodeError: (() -> Void)?
+    var onDecodeError: ((UInt64) -> Void)?
     // Called only for VideoToolbox failures, never for parameter or IDR waits.
     var onHevcFailure: ((UInt64) -> Void)?
     var onYuv444Fallback: (() -> Void)?
@@ -120,9 +121,13 @@ final class HardwareVideoDecoder {
     }
 
     func resetInlineForRecovery(completion: @escaping () -> Void) {
+        inboxLock.lock()
+        defer { inboxLock.unlock() }
+        inbox.restart()
         decodeQueue.async { [weak self] in
             guard let self else { return }
             self.resetInlineDecoder()
+            self.needsSampleSync = true
             completion()
         }
     }
@@ -131,10 +136,10 @@ final class HardwareVideoDecoder {
         os_unfair_lock_lock(stateLock)
         lastKeyframeRequestAt = CACurrentMediaTime()
         os_unfair_lock_unlock(stateLock)
-        onDecodeError?()
+        if let owner = inputFormat?.connection { onDecodeError?(owner) }
     }
 
-    private func maybeRetryKeyframeRequest() {
+    private func maybeRetryKeyframeRequest(connection: UInt64? = nil) {
         let now = CACurrentMediaTime()
         os_unfair_lock_lock(stateLock)
         guard !inlineDecodingSuspended else {
@@ -150,8 +155,8 @@ final class HardwareVideoDecoder {
             }
         }
         os_unfair_lock_unlock(stateLock)
-        if shouldRequest {
-            onDecodeError?()
+        if shouldRequest, let owner = connection ?? inputFormat?.connection {
+            onDecodeError?(owner)
         }
     }
 
@@ -171,15 +176,23 @@ final class HardwareVideoDecoder {
         requestKeyframeForRecovery()
     }
 
+    func beginStream(connection: UInt64) {
+        inboxLock.lock()
+        inbox.reset(connection: connection)
+        inboxLock.unlock()
+    }
+
     func invalidate() {
+        inboxLock.lock()
+        inbox.reset(connection: nil)
         decodeQueue.async { [weak self] in
             self?.resetInlineDecoder()
             self?.formatDesc = nil
             self?.inputFormat = nil
-            self?.cachedVps = nil
-            self?.cachedSps = nil
-            self?.cachedPps = nil
+            self?.parameters = nil
+            self?.needsSampleSync = true
         }
+        inboxLock.unlock()
     }
 
     func decodeAnnexB(
@@ -190,106 +203,83 @@ final class HardwareVideoDecoder {
         isFullRange: Bool = true,
         isHdr10: Bool = false,
         isYuv444: Bool = false,
+        syncHint: Bool,
         connectionGeneration: UInt64
     ) {
-        decodeQueue.async { [weak self] in
-            self?.decodeSync(
-                data,
-                codec: codec,
-                width: width,
-                height: height,
-                isFullRange: isFullRange,
-                isHdr10: isHdr10,
-                isYuv444: isYuv444,
-                connectionGeneration: connectionGeneration
-            )
-        }
-    }
-
-    private func decodeSync(
-        _ data: Data,
-        codec: VideoCodecId,
-        width: UInt32,
-        height: UInt32,
-        isFullRange: Bool,
-        isHdr10: Bool,
-        isYuv444: Bool,
-        connectionGeneration: UInt64
-    ) {
-        let t0 = CACurrentMediaTime()
-        let nextFormat = DecoderInputFormat(
+        let format = DecoderInputFormat(
             codec: codec, width: width, height: height, fullRange: isFullRange,
             hdr10: isHdr10, yuv444: isYuv444, connection: connectionGeneration
         )
+        let frame = VideoDecodeInbox.Frame(format: format, arrival: CACurrentMediaTime(),
+                                           data: data, syncHint: syncHint)
+        inboxLock.lock()
+        let ticket = inbox.offer(frame)
+        inboxLock.unlock()
+        if let ticket { scheduleNext(ticket) }
+    }
+
+    private func scheduleNext(_ ticket: UInt64) {
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            self.inboxLock.lock()
+            let work = self.inbox.next(ticket, now: CACurrentMediaTime())
+            self.inboxLock.unlock()
+            guard let work else { return }
+            switch work {
+            case .decode(let frame):
+                self.decodeSync(frame)
+            case .requestSync(let owner):
+                // Pressure is a missing reference, not a VideoToolbox fault.
+                self.needsSampleSync = true
+                self.needsKeyframe = true
+                self.maybeRetryKeyframeRequest(connection: owner)
+            }
+            // Let foreground/reset work run between pictures, even during a burst.
+            self.scheduleNext(ticket)
+        }
+    }
+
+    private func decodeSync(_ frame: VideoDecodeInbox.Frame) {
+        let t0 = CACurrentMediaTime()
+        let nextFormat = frame.format
+        let codec = nextFormat.codec
+        let isFullRange = nextFormat.fullRange
+        let isHdr10 = nextFormat.hdr10
+        let connectionGeneration = nextFormat.connection
         if inputFormat != nextFormat {
             resetInlineDecoder()
             formatDesc = nil
-            cachedVps = nil
-            cachedSps = nil
-            cachedPps = nil
+            parameters = nil
+            needsSampleSync = true
             inputFormat = nextFormat
             activeFullRange = isFullRange
             activeHdr10 = isHdr10
-            activeYuv444 = isYuv444
+            activeYuv444 = nextFormat.yuv444
         }
 
-        let nalus = splitAnnexB(data)
-        guard !nalus.isEmpty else { return }
-
-        var paramChanged = false
-        var vclNalus: [Data] = []
-        var isIdrFrame = false
-
-        for nalu in nalus {
-            guard !nalu.isEmpty else { continue }
-            let first = nalu[nalu.startIndex]
-            switch codec {
-            case .h264:
-                let naluType = first & 0x1F
-                if naluType == 7 {
-                    if cachedSps != nalu { cachedSps = nalu; paramChanged = true }
-                } else if naluType == 8 {
-                    if cachedPps != nalu { cachedPps = nalu; paramChanged = true }
-                } else if naluType == 1 || naluType == 5 {
-                    if naluType == 5 { isIdrFrame = true }
-                    vclNalus.append(nalu)
-                }
-            case .hevc:
-                let naluType = (first >> 1) & 0x3F
-                if naluType == 32 {
-                    if cachedVps != nalu { cachedVps = nalu; paramChanged = true }
-                } else if naluType == 33 {
-                    if cachedSps != nalu { cachedSps = nalu; paramChanged = true }
-                } else if naluType == 34 {
-                    if cachedPps != nalu { cachedPps = nalu; paramChanged = true }
-                } else if naluType <= 21 {
-                    if (16...21).contains(naluType) { isIdrFrame = true }
-                    vclNalus.append(nalu)
-                }
-            }
-        }
-
-        if paramChanged {
-            resetInlineDecoder()
-            // If VideoToolbox rejects the new parameters, never decode the
-            // picture with the previous description or forward it to PiP.
+        guard let unit = frame.parsed ?? VideoAccessUnit.parse(frame.data, codec: codec) else {
+            // Never splice a partial SPS/PPS/VPS into a valid description.
+            if parameters != nil || session != nil { resetInlineDecoder() }
             formatDesc = nil
-        }
-        if formatDesc == nil { updateFormatDescription(codec: codec) }
-
-        guard let formatDesc = formatDesc, !vclNalus.isEmpty else {
-            if !vclNalus.isEmpty && needsKeyframe {
-                maybeRetryKeyframeRequest()
-            }
+            parameters = nil
+            needsSampleSync = true
+            maybeRetryKeyframeRequest()
             return
         }
-
-        var avcc = Data()
-        for nalu in vclNalus {
-            var lenBE = UInt32(nalu.count).bigEndian
-            withUnsafeBytes(of: &lenBE) { avcc.append(contentsOf: $0) }
-            avcc.append(nalu)
+        if let next = unit.headers, parameters != next {
+            if parameters != nil || session != nil { resetInlineDecoder() }
+            parameters = next
+            formatDesc = nil
+            needsSampleSync = true
         }
+        if formatDesc == nil { updateFormatDescription(codec: codec) }
+        guard !unit.avcc.isEmpty else { return }
+        let isIdrFrame = unit.randomAccess
+        guard let formatDesc, !needsSampleSync || isIdrFrame else {
+            maybeRetryKeyframeRequest()
+            return
+        }
+        let avcc = unit.avcc
 
         let count = avcc.count
         var blockBuffer: CMBlockBuffer?
@@ -339,6 +329,7 @@ final class HardwareVideoDecoder {
         )
         guard st3 == noErr, let sb = sampleBuffer else { return }
 
+        if isIdrFrame { needsSampleSync = false }
         if let tap = onSampleBuffer {
             if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) {
                 let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
@@ -471,7 +462,7 @@ final class HardwareVideoDecoder {
 
         switch codec {
         case .h264:
-            guard let sps = cachedSps, let pps = cachedPps else { return }
+            guard let sps = parameters?.sps, let pps = parameters?.pps else { return }
             status = sps.withUnsafeBytes { spsPtr in
                 pps.withUnsafeBytes { ppsPtr in
                     let ptrs: [UnsafePointer<UInt8>] = [
@@ -490,7 +481,7 @@ final class HardwareVideoDecoder {
                 }
             }
         case .hevc:
-            guard let vps = cachedVps, let sps = cachedSps, let pps = cachedPps else { return }
+            guard let vps = parameters?.vps, let sps = parameters?.sps, let pps = parameters?.pps else { return }
             status = vps.withUnsafeBytes { vpsPtr in
                 sps.withUnsafeBytes { spsPtr in
                     pps.withUnsafeBytes { ppsPtr in
@@ -592,36 +583,5 @@ final class HardwareVideoDecoder {
             VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
             session = created
         }
-    }
-
-    private func splitAnnexB(_ data: Data) -> [Data] {
-        var starts: [(Int, Int)] = []
-        let bytes = [UInt8](data)
-        let n = bytes.count
-        var i = 0
-        while i + 3 < n {
-            if bytes[i] == 0 && bytes[i + 1] == 0 {
-                if bytes[i + 2] == 1 {
-                    starts.append((i, i + 3))
-                    i += 3
-                    continue
-                } else if bytes[i + 2] == 0 && bytes[i + 3] == 1 {
-                    starts.append((i, i + 4))
-                    i += 4
-                    continue
-                }
-            }
-            i += 1
-        }
-        var out: [Data] = []
-        out.reserveCapacity(starts.count)
-        for idx in 0..<starts.count {
-            let s = starts[idx].1
-            let e = (idx + 1 < starts.count) ? starts[idx + 1].0 : n
-            if s < e {
-                out.append(Data(bytes[s..<e]))
-            }
-        }
-        return out
     }
 }

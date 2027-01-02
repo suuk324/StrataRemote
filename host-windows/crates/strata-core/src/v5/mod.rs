@@ -8,3 +8,4 @@ pub mod relay;
 pub mod session;
 pub mod signal;
 pub mod udp;
+pub mod video;

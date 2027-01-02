@@ -252,9 +252,8 @@ final class LumaStreamSession: ObservableObject {
                 self.applyVideoRecovery(action, decoder: true)
             }
         }
-        videoDecoder.onDecodeError = { [weak self] in
+        videoDecoder.onDecodeError = { [weak self] generation in
             guard let self else { return }
-            let generation = self.connectionGeneration
             self.netQueue.async { [weak self] in
                 guard let self, self.connectionGeneration == generation, self.connected,
                       self.videoPresentationActive, !self.isHeadlessSession else { return }
@@ -300,6 +299,7 @@ final class LumaStreamSession: ObservableObject {
     private func beginTransport(headless: Bool, request: StartStreamRequest) -> UInt64 {
         teardownTransportOnNetQueue()
         transport.begin(headless: headless)
+        if !headless { videoDecoder.beginStream(connection: connectionGeneration) }
         targetStreamReq = request
         publishForCurrentConnection { self.takenOverReason = nil }
         return connectionGeneration
@@ -712,6 +712,7 @@ final class LumaStreamSession: ObservableObject {
                 isFullRange: isFullRange,
                 isHdr10: isHdr10,
                 isYuv444: isYuv444,
+                syncHint: (flags & 0x01) != 0,
                 connectionGeneration: generation
             )
             netQueue.async { [weak self] in
