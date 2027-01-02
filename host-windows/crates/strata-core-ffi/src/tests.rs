@@ -374,7 +374,14 @@ fn offline_lan_end_to_end_ffi_media_cursor_telemetry_and_uplink() {
                     codec: VideoCodecId::Hevc,
                     flags: KEYFRAME | FULL_RANGE | HDR10 | YUV444,
                 },
-                bytes: vec![0, 0, 0, 1, 0x40, 0x01, 0xAA, 0xBB],
+                // A VPS alone cannot start a decoder. Exercise all three HEVC
+                // parameter NALs and an IDR before delivering the dependent slice.
+                bytes: vec![
+                    0, 0, 0, 1, 0x40, 1, 0xaa, 0xbb,
+                    0, 0, 1, 0x42, 1, 0xcc,
+                    0, 0, 1, 0x44, 1, 0xdd,
+                    0, 0, 1, 0x26, 1, 0xee,
+                ],
             };
             // Exercise the actual mobile callback path. A small delta
             // overtakes the IDR tail; a later delta misses its reference.
@@ -384,6 +391,7 @@ fn offline_lan_end_to_end_ffi_media_cursor_telemetry_and_uplink() {
             host_sock.send_to(&packets[0], est.remote_addr).await.unwrap();
             let mut delta = video.clone();
             delta.metadata.flags &= !KEYFRAME;
+            delta.bytes = vec![0, 0, 1, 0x02, 1, 0x37];
             delta.metadata.frame_id = 2;
             delta.metadata.pts_us += 1;
             for pkt in est.session.packetize_video(&delta).unwrap() {
@@ -557,6 +565,9 @@ fn offline_lan_end_to_end_ffi_media_cursor_telemetry_and_uplink() {
     // Verify B2 video flags
     let videos = cap.videos.lock().unwrap();
     assert_eq!(videos.len(), 2);
+    assert_eq!(videos[0].0.len(), 4_200);
+    assert_eq!(videos[1].0, [0, 0, 1, 0x02, 1, 0x37]);
+    assert_eq!(videos[1].1 & u32::from(KEYFRAME), 0);
     assert_eq!(videos[1].3, 99_887_767);
     let (_, flags, codec, pts, w, h) = videos[0];
     assert_eq!(
